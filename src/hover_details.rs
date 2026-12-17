@@ -5,7 +5,9 @@
 use std::time::{Duration, SystemTime};
 
 use crate::models::{AppUsageData, UsageData, UsageSection};
-use crate::usage_stats::{LocalTokenStats, TokenTotals, WindowTotals, SESSION_WINDOW, WEEKLY_WINDOW};
+use crate::usage_stats::{
+    LocalTokenStats, TokenTotals, WindowTotals, SESSION_WINDOW, WEEKLY_WINDOW,
+};
 
 /// Pace differences smaller than this many points read as "on pace".
 const ON_PACE_POINTS: f64 = 2.0;
@@ -19,7 +21,7 @@ struct Window<'a> {
 
 /// Tooltip text for widget column `index` (the widget's provider order:
 /// Claude Code, Codex, Antigravity Gemini, Antigravity Claude/GPT,
-/// Antigravity Argon, Grok, Cursor). `clock` formats a reset time in local time.
+/// Grok, Cursor). `clock` formats a reset time in local time.
 pub fn provider_details(
     index: usize,
     data: Option<&AppUsageData>,
@@ -28,13 +30,60 @@ pub fn provider_details(
     clock: &dyn Fn(SystemTime) -> String,
 ) -> String {
     let (title, usage, tokens, priced, top, bottom_label, bottom_duration) = match index {
-        0 => ("Claude Code", data.and_then(|d| d.claude_code.as_ref()), stats.claude, true, true, "7-day", Some(WEEKLY_WINDOW)),
-        1 => ("Codex", data.and_then(|d| d.codex.as_ref()), stats.codex, false, true, "7-day", Some(WEEKLY_WINDOW)),
-        2 => ("Antigravity: Gemini", data.and_then(|d| d.antigravity.as_ref()), WindowTotals::default(), false, true, "7-day", Some(WEEKLY_WINDOW)),
-        3 => ("Antigravity: Claude/GPT", data.and_then(|d| d.antigravity_claude.as_ref()), WindowTotals::default(), false, true, "7-day", Some(WEEKLY_WINDOW)),
-        4 => ("Antigravity: Argon", data.and_then(|d| d.antigravity_argon.as_ref()), WindowTotals::default(), false, false, "7-day", Some(WEEKLY_WINDOW)),
-        5 => ("Grok", data.and_then(|d| d.grok.as_ref()), WindowTotals::default(), false, false, "7-day", Some(WEEKLY_WINDOW)),
-        6 => ("Cursor", data.and_then(|d| d.cursor.as_ref()), WindowTotals::default(), false, false, "Monthly", None),
+        0 => (
+            "Claude Code",
+            data.and_then(|d| d.claude_code.as_ref()),
+            stats.claude,
+            true,
+            true,
+            "7-day",
+            Some(WEEKLY_WINDOW),
+        ),
+        1 => (
+            "Codex",
+            data.and_then(|d| d.codex.as_ref()),
+            stats.codex,
+            false,
+            true,
+            "7-day",
+            Some(WEEKLY_WINDOW),
+        ),
+        2 => (
+            "Antigravity: Gemini",
+            data.and_then(|d| d.antigravity.as_ref()),
+            WindowTotals::default(),
+            false,
+            true,
+            "7-day",
+            Some(WEEKLY_WINDOW),
+        ),
+        3 => (
+            "Antigravity: Claude/GPT",
+            data.and_then(|d| d.antigravity_claude.as_ref()),
+            WindowTotals::default(),
+            false,
+            true,
+            "7-day",
+            Some(WEEKLY_WINDOW),
+        ),
+        4 => (
+            "Grok",
+            data.and_then(|d| d.grok.as_ref()),
+            WindowTotals::default(),
+            false,
+            false,
+            "7-day",
+            Some(WEEKLY_WINDOW),
+        ),
+        5 => (
+            "Cursor",
+            data.and_then(|d| d.cursor.as_ref()),
+            WindowTotals::default(),
+            false,
+            false,
+            "Monthly",
+            None,
+        ),
         _ => return String::new(),
     };
     let Some(usage) = usage else {
@@ -108,7 +157,10 @@ fn window_lines(
             Err(_) => format!("  Reset due ({})", clock(resets_at)),
         };
         lines.push(reset);
-        if let Some(pace) = window.duration.and_then(|d| pace_text(used, resets_at, d, now)) {
+        if let Some(pace) = window
+            .duration
+            .and_then(|d| pace_text(used, resets_at, d, now))
+        {
             lines.push(format!("  Pace: {pace}"));
         }
     }
@@ -124,7 +176,11 @@ fn window_lines(
             lines.push(format!(
                 "  Cost: ${:.2} est.{}",
                 tokens.cost_usd,
-                if tokens.cost_incomplete { " (some models unpriced)" } else { "" }
+                if tokens.cost_incomplete {
+                    " (some models unpriced)"
+                } else {
+                    ""
+                }
             ));
         }
     }
@@ -139,7 +195,12 @@ fn elapsed_percent(resets_at: SystemTime, duration: Duration, now: SystemTime) -
 }
 
 /// "N pts ahead/behind" compares the share used with the share of time elapsed.
-fn pace_text(used: f64, resets_at: SystemTime, duration: Duration, now: SystemTime) -> Option<String> {
+fn pace_text(
+    used: f64,
+    resets_at: SystemTime,
+    duration: Duration,
+    now: SystemTime,
+) -> Option<String> {
     let elapsed = elapsed_percent(resets_at, duration, now)?;
     let delta = used - elapsed;
     let verdict = if delta.abs() < ON_PACE_POINTS {
@@ -187,7 +248,10 @@ mod tests {
     }
 
     fn section(percentage: f64, resets_at: Option<SystemTime>) -> UsageSection {
-        UsageSection { percentage, resets_at }
+        UsageSection {
+            percentage,
+            resets_at,
+        }
     }
 
     #[test]
@@ -195,10 +259,21 @@ mod tests {
         let now = at(1_000_000);
         // 5-hour window resetting in 3.5 h: 1.5 h (30%) elapsed.
         let resets = now + Duration::from_secs(12_600);
-        assert_eq!(elapsed_percent(resets, SESSION_WINDOW, now).unwrap().round(), 30.0);
-        assert!(pace_text(42.0, resets, SESSION_WINDOW, now).unwrap().starts_with("12 pts ahead"));
-        assert!(pace_text(10.0, resets, SESSION_WINDOW, now).unwrap().starts_with("20 pts behind"));
-        assert!(pace_text(31.0, resets, SESSION_WINDOW, now).unwrap().starts_with("on pace"));
+        assert_eq!(
+            elapsed_percent(resets, SESSION_WINDOW, now)
+                .unwrap()
+                .round(),
+            30.0
+        );
+        assert!(pace_text(42.0, resets, SESSION_WINDOW, now)
+            .unwrap()
+            .starts_with("12 pts ahead"));
+        assert!(pace_text(10.0, resets, SESSION_WINDOW, now)
+            .unwrap()
+            .starts_with("20 pts behind"));
+        assert!(pace_text(31.0, resets, SESSION_WINDOW, now)
+            .unwrap()
+            .starts_with("on pace"));
     }
 
     #[test]
@@ -243,7 +318,7 @@ mod tests {
         let now = at(1_000_000);
         let stats = LocalTokenStats::default();
         assert_eq!(
-            provider_details(5, None, &stats, now, &|_| String::new()),
+            provider_details(4, None, &stats, now, &|_| String::new()),
             "Grok\nNo usage data yet"
         );
         let data = AppUsageData {
@@ -261,10 +336,10 @@ mod tests {
             }),
             ..Default::default()
         };
-        let grok = provider_details(5, Some(&data), &stats, now, &|_| "x".into());
+        let grok = provider_details(4, Some(&data), &stats, now, &|_| "x".into());
         assert!(!grok.contains("5-hour"));
         assert!(grok.contains("7-day: 20% used"));
-        let cursor = provider_details(6, Some(&data), &stats, now, &|_| "x".into());
+        let cursor = provider_details(5, Some(&data), &stats, now, &|_| "x".into());
         assert!(cursor.contains("Monthly: 50% used, 50% left\r\n"));
         assert!(!cursor.contains("Pace"));
         let codex = provider_details(1, Some(&data), &stats, now, &|_| "x".into());

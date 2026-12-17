@@ -18,7 +18,6 @@ pub struct AppUsageData {
     pub codex: Option<UsageData>,
     pub antigravity: Option<UsageData>,
     pub antigravity_claude: Option<UsageData>,
-    pub antigravity_argon: Option<UsageData>,
     pub grok: Option<UsageData>,
     pub cursor: Option<UsageData>,
     pub claude_code_auth_required: bool,
@@ -33,5 +32,4 @@ pub struct AppUsageData {
 pub struct AntigravityUsage {
     pub gemini: Option<UsageData>,
     pub claude: Option<UsageData>,
-    pub argon: Option<UsageData>,
 }

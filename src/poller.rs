@@ -2,10 +2,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -21,32 +22,21 @@ const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const GROK_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const CURSOR_USAGE_URL: &str =
     "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage";
-const ANTIGRAVITY_CREDENTIAL_TARGET: &str = "gemini:antigravity";
-const ANTIGRAVITY_ENDPOINTS: &[&str] = &[
-    "https://daily-cloudcode-pa.googleapis.com",
-    "https://daily-cloudcode-pa.sandbox.googleapis.com",
-    "https://cloudcode-pa.googleapis.com",
-];
+const ANTIGRAVITY_CREDENTIAL_TARGET: &str = "gemini:antigravity-unified";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const PROVIDER_CLIENT_VERSION: &str =
     concat!("claude-code-usage-monitor/", env!("CARGO_PKG_VERSION"));
 
 static CURSOR_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-/// Credential state seen right after a CLI refresh that left the token expired,
-/// per credential source. While the stored refresh token and expiry stay the
-/// same, the CLI is not called again (see `claude_refresh_decision`).
-/// Antigravity access token refreshed in this process. Kept in memory only:
-/// `agy` owns the Credential Manager entry and nothing is written back.
-static ANTIGRAVITY_TOKEN_CACHE: Mutex<Option<CachedAccessToken>> = Mutex::new(None);
-const ANTIGRAVITY_REFRESH_MARGIN: Duration = Duration::from_secs(60);
-const ANTIGRAVITY_DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
-const ANTIGRAVITY_CLIENT_FILE_ENV: &str = "CLAUDE_USAGE_MONITOR_ANTIGRAVITY_OAUTH_CLIENT_FILE";
 /// Codex sign-in fingerprint seen after an app-server read that failed; the
 /// app-server is not started again until the sign-in changes.
 static FAILED_CODEX_REFRESH: Mutex<Option<u64>> = Mutex::new(None);
 /// Grok sign-in fingerprint seen after a CLI refresh that did not help; the
 /// CLI is not started again until Grok's sign-in changes.
 static FAILED_GROK_REFRESH: Mutex<Option<u64>> = Mutex::new(None);
+/// Credential state seen right after a CLI refresh that left the token expired,
+/// per credential source. While the stored refresh token and expiry stay the
+/// same, the CLI is not called again (see `claude_refresh_decision`).
 static FAILED_CLAUDE_REFRESHES: Mutex<Vec<(String, ClaudeRefreshKey)>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,81 +152,32 @@ struct CodexRateLimitWindow {
 }
 
 #[derive(Deserialize)]
-struct AntigravityAuthFile {
-    token: AntigravityTokenData,
+struct AgyUsageOutput {
+    status: Option<String>,
+    command: Option<AgyUsageCommand>,
 }
 
 #[derive(Deserialize)]
-struct AntigravityTokenData {
-    access_token: String,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    #[serde(default)]
-    expiry: Option<String>,
-}
-
-/// OAuth installed-app client used to refresh the `agy` sign-in, read from a
-/// local file (never stored in this repository). T3 Code's
-/// `antigravity-acp/acp_token.json` has this shape.
-#[derive(Clone, Deserialize)]
-struct AntigravityOAuthClient {
-    client_id: String,
-    client_secret: String,
-    #[serde(default)]
-    token_uri: Option<String>,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    #[serde(default)]
-    project_id: Option<String>,
+struct AgyUsageCommand {
+    data: Option<AgyUsageData>,
 }
 
 #[derive(Deserialize)]
-struct GoogleTokenResponse {
-    access_token: String,
-    #[serde(default)]
-    expires_in: Option<u64>,
-}
-
-#[derive(Clone)]
-struct CachedAccessToken {
-    refresh_fingerprint: u64,
-    access_token: String,
-    expires_at: SystemTime,
-}
-
-/// Token and optional project to use for one Antigravity poll.
-struct AntigravityAccess {
-    access_token: String,
-    project: Option<String>,
+struct AgyUsageData {
+    groups: Option<Vec<AgyUsageGroup>>,
 }
 
 #[derive(Deserialize)]
-struct AntigravityLoadResponse {
-    #[serde(rename = "cloudaicompanionProject")]
-    project: Option<String>,
+struct AgyUsageGroup {
+    name: Option<String>,
+    buckets: Option<Vec<AgyUsageBucket>>,
 }
 
 #[derive(Deserialize)]
-struct AntigravityQuotaSummaryResponse {
-    groups: Option<Vec<AntigravityQuotaSummaryGroup>>,
-}
-
-#[derive(Deserialize)]
-struct AntigravityQuotaSummaryGroup {
-    #[serde(rename = "displayName")]
-    display_name: Option<String>,
-    description: Option<String>,
-    buckets: Option<Vec<AntigravityQuotaSummaryBucket>>,
-}
-
-#[derive(Clone, Deserialize)]
-struct AntigravityQuotaSummaryBucket {
-    #[serde(rename = "bucketId")]
-    bucket_id: Option<String>,
+struct AgyUsageBucket {
+    id: Option<String>,
     window: Option<String>,
-    #[serde(rename = "remainingFraction")]
     remaining_fraction: Option<f64>,
-    #[serde(rename = "resetTime")]
     reset_time: Option<String>,
 }
 
@@ -395,7 +336,6 @@ fn poll_with(
             Ok(antigravity) => {
                 data.antigravity = antigravity.gemini;
                 data.antigravity_claude = antigravity.claude;
-                data.antigravity_argon = antigravity.argon;
             }
             Err(error) => {
                 if active_provider_count > 1 {
@@ -437,7 +377,6 @@ fn poll_with(
         && data.codex.is_none()
         && data.antigravity.is_none()
         && data.antigravity_claude.is_none()
-        && data.antigravity_argon.is_none()
         && data.grok.is_none()
         && data.cursor.is_none()
     {
@@ -507,22 +446,63 @@ fn codex_refresh_allowed(last_failed: Option<u64>, current: u64) -> bool {
     last_failed != Some(current)
 }
 
+fn resolve_agy_executable() -> std::ffi::OsString {
+    dirs::data_local_dir()
+        .map(|dir| {
+            dir.join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("agy.exe")
+        })
+        .filter(|path| path.is_file())
+        .map(PathBuf::into_os_string)
+        .unwrap_or_else(|| "agy".into())
+}
+
+fn classify_agy_usage_failure(stderr: &str) -> PollError {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("please sign in") || lower.contains("not logged into") {
+        return PollError::AuthRequired;
+    }
+    if lower.contains("unexpected argument \"usage\"") {
+        diagnose::log("agy too old for `usage`");
+    }
+    PollError::RequestFailed
+}
+
 fn poll_antigravity() -> Result<AntigravityUsage, PollError> {
-    let creds = match read_antigravity_credentials() {
-        Some(creds) => creds,
-        None => {
-            diagnose::log("Antigravity usage poll failed: no Antigravity credentials found");
+    let agy = resolve_agy_executable();
+    let mut cmd = Command::new(agy);
+    cmd.args(["usage", "--json"])
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .current_dir(claude_refresh_working_dir())
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let (code, stdout, stderr) = match run_capturing_with_timeout(&mut cmd, Duration::from_secs(30))
+    {
+        Ok(Some(result)) => result,
+        Ok(None) => {
+            diagnose::log("Antigravity usage poll timed out");
+            return Err(PollError::RequestFailed);
+        }
+        Err(_) => {
+            diagnose::log("agy not found");
             return Err(PollError::NoCredentials);
         }
     };
 
-    let access = resolve_antigravity_access(&creds, SystemTime::now());
-    let data = fetch_antigravity_usage(&access.access_token, access.project.as_deref())?;
+    if code != Some(0) {
+        return Err(classify_agy_usage_failure(&stderr));
+    }
+
+    let data = antigravity_usage_from_agy_output(&stdout).ok_or(PollError::RequestFailed)?;
     diagnose::log(format!(
-        "Antigravity quota pools: Gemini={}, Claude/GPT={}, Argon={}",
+        "Antigravity quota pools: Gemini={}, Claude/GPT={}",
         data.gemini.is_some(),
-        data.claude.is_some(),
-        data.argon.is_some()
+        data.claude.is_some()
     ));
     Ok(data)
 }
@@ -586,7 +566,10 @@ fn grok_expired_sign_in_fingerprint(entries: &BTreeMap<String, GrokAuthEntry>) -
     let mut found = false;
     for entry in entries.values() {
         let renewable = matches!(entry.auth_mode, GrokAuthMode::Oidc | GrokAuthMode::External)
-            && entry.refresh_token.as_deref().is_some_and(|value| !value.trim().is_empty())
+            && entry
+                .refresh_token
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
             && entry.oidc_issuer.as_deref().is_some_and(is_xai_grok_issuer);
         if renewable {
             found = true;
@@ -862,7 +845,9 @@ fn codex_app_server_rate_limits() -> Option<UsageData> {
 
     let codex_path = resolve_windows_codex_path();
     let lower = codex_path.to_lowercase();
-    diagnose::log(format!("reading Codex rate limits via {codex_path} app-server"));
+    diagnose::log(format!(
+        "reading Codex rate limits via {codex_path} app-server"
+    ));
     let mut cmd = if lower.ends_with(".cmd") {
         let mut c = Command::new("cmd.exe");
         c.arg("/c").arg(&codex_path).arg("app-server");
@@ -915,7 +900,10 @@ fn codex_app_server_rate_limits() -> Option<UsageData> {
         }
     });
     let answer = if written.is_ok() {
-        receiver.recv_timeout(Duration::from_secs(20)).ok().flatten()
+        receiver
+            .recv_timeout(Duration::from_secs(20))
+            .ok()
+            .flatten()
     } else {
         None
     };
@@ -978,6 +966,70 @@ fn codex_usage_from_app_server_line(line: &str) -> Option<Option<UsageData>> {
             secondary_window: Some(snapshot.secondary.and_then(window)),
         }))),
     }))
+}
+
+/// Spawn a command with piped stdout/stderr, draining both pipes in background
+/// threads so full buffers cannot deadlock `try_wait`. Returns `Err` if the
+/// command fails to spawn, `Ok(None)` on timeout, or `Ok(Some((exit_code, stdout, stderr)))`.
+fn run_capturing_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<Option<(Option<i32>, String, String)>> {
+    let mut child = cmd.spawn()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe.take() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = stdout_tx.send(buf);
+    });
+
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe.take() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = stderr_tx.send(buf);
+    });
+
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+        }
+    };
+
+    let pipe_timeout = Duration::from_secs(5);
+    let Ok(stdout_bytes) = stdout_rx.recv_timeout(pipe_timeout) else {
+        return Ok(None);
+    };
+    let Ok(stderr_bytes) = stderr_rx.recv_timeout(pipe_timeout) else {
+        return Ok(None);
+    };
+
+    Ok(Some((
+        status.code(),
+        String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    )))
 }
 
 /// Spawn a command and wait up to `timeout` for it to finish.
@@ -1574,140 +1626,7 @@ fn credential_file_watch_signature(name: &str, path: Option<PathBuf>) -> String 
     }
 }
 
-// Pin the quota protocol client to the version known to expose all shared
-// buckets. Older installed IDE versions can silently return only third-party
-// quotas. This is a protocol compatibility header, not the monitor version.
-fn antigravity_user_agent() -> &'static str {
-    "antigravity/hub/2.24.0 (aidev_client; os_type=windows; arch=amd64; cl=963137146)"
-}
-
-fn fetch_antigravity_usage(
-    token: &str,
-    project_hint: Option<&str>,
-) -> Result<AntigravityUsage, PollError> {
-    let mut auth_error = false;
-    let mut last_error = PollError::RequestFailed;
-
-    for base_url in ANTIGRAVITY_ENDPOINTS {
-        match fetch_antigravity_usage_from_endpoint(base_url, token, project_hint) {
-            Ok(data) => return Ok(data),
-            Err(PollError::AuthRequired) => auth_error = true,
-            Err(error) => last_error = error,
-        }
-    }
-
-    if auth_error {
-        Err(PollError::AuthRequired)
-    } else {
-        Err(last_error)
-    }
-}
-
-fn fetch_antigravity_usage_from_endpoint(
-    base_url: &str,
-    token: &str,
-    project_hint: Option<&str>,
-) -> Result<AntigravityUsage, PollError> {
-    let project = match project_hint {
-        Some(project) => Some(project.to_string()),
-        None => fetch_antigravity_project(base_url, token)?,
-    };
-    if let Some(project) = project.as_deref() {
-        match fetch_antigravity_quota_summary(base_url, token, project) {
-            Ok(data) => return Ok(data),
-            Err(PollError::AuthRequired) => return Err(PollError::AuthRequired),
-            Err(error) => diagnose::log(format!(
-                "Antigravity retrieveUserQuotaSummary failed, time-window quota unavailable: {error:?}"
-            )),
-        }
-    }
-
-    // Legacy model quota does not identify its time window. Do not present it
-    // as a five-hour or weekly balance; fail visibly rather than inventing data.
-    Err(PollError::RequestFailed)
-}
-
-fn fetch_antigravity_project(base_url: &str, token: &str) -> Result<Option<String>, PollError> {
-    let agent = build_agent()?;
-    let body = serde_json::json!({
-        "metadata": {
-            "ideType": "ANTIGRAVITY"
-        }
-    });
-
-    let resp = match agent
-        .post(&format!("{base_url}/v1internal:loadCodeAssist"))
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Content-Type", "application/json")
-        .set("User-Agent", antigravity_user_agent())
-        .send_json(&body)
-    {
-        Ok(resp) => resp,
-        Err(ureq::Error::Status(code, _)) if code == 401 || code == 403 => {
-            diagnose::log(format!(
-                "Antigravity loadCodeAssist returned auth error status {code}"
-            ));
-            return Err(PollError::AuthRequired);
-        }
-        Err(error) => {
-            diagnose::log_error("Antigravity loadCodeAssist request failed", error);
-            return Err(PollError::RequestFailed);
-        }
-    };
-
-    let response: AntigravityLoadResponse = match resp.into_json() {
-        Ok(response) => response,
-        Err(error) => {
-            diagnose::log_error("unable to parse Antigravity loadCodeAssist response", error);
-            return Err(PollError::RequestFailed);
-        }
-    };
-
-    Ok(response.project.filter(|project| !project.is_empty()))
-}
-
-fn fetch_antigravity_quota_summary(
-    base_url: &str,
-    token: &str,
-    project: &str,
-) -> Result<AntigravityUsage, PollError> {
-    let agent = build_agent()?;
-    let body = serde_json::json!({ "project": project });
-
-    let resp = match agent
-        .post(&format!("{base_url}/v1internal:retrieveUserQuotaSummary"))
-        .set("Authorization", &format!("Bearer {token}"))
-        .set("Content-Type", "application/json")
-        .set("User-Agent", antigravity_user_agent())
-        .send_json(&body)
-    {
-        Ok(resp) => resp,
-        Err(ureq::Error::Status(code, _)) if code == 401 || code == 403 => {
-            return Err(PollError::AuthRequired);
-        }
-        Err(error) => {
-            diagnose::log_error("Antigravity retrieveUserQuotaSummary request failed", error);
-            return Err(PollError::RequestFailed);
-        }
-    };
-
-    let response: AntigravityQuotaSummaryResponse = match resp.into_json() {
-        Ok(response) => response,
-        Err(error) => {
-            diagnose::log_error(
-                "unable to parse Antigravity retrieveUserQuotaSummary response",
-                error,
-            );
-            return Err(PollError::RequestFailed);
-        }
-    };
-
-    antigravity_usage_from_summary(response).ok_or(PollError::RequestFailed)
-}
-
-fn antigravity_section_from_summary_bucket(
-    bucket: &AntigravityQuotaSummaryBucket,
-) -> Option<UsageSection> {
+fn antigravity_section_from_bucket(bucket: &AgyUsageBucket) -> Option<UsageSection> {
     let remaining = bucket.remaining_fraction?;
     if !remaining.is_finite() || !(0.0..=1.0).contains(&remaining) {
         return None;
@@ -1731,34 +1650,25 @@ fn missing_antigravity_usage() -> UsageData {
     }
 }
 
-fn antigravity_usage_from_summary(
-    response: AntigravityQuotaSummaryResponse,
-) -> Option<AntigravityUsage> {
+fn antigravity_usage_from_agy_output(stdout: &str) -> Option<AntigravityUsage> {
+    let output: AgyUsageOutput = serde_json::from_str(stdout.trim()).ok()?;
+    if output.status.as_deref() != Some("SUCCESS") {
+        return None;
+    }
+    let groups = output.command?.data?.groups?;
     let mut result = AntigravityUsage::default();
-    for group in response.groups.unwrap_or_default() {
-        let name = format!(
-            "{} {}",
-            group.display_name.as_deref().unwrap_or(""),
-            group.description.as_deref().unwrap_or("")
-        )
-        .to_ascii_lowercase();
+    for group in groups {
+        let name = group.name.as_deref().unwrap_or("").to_ascii_lowercase();
         for bucket in group.buckets.unwrap_or_default() {
-            let id = bucket
-                .bucket_id
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let id = bucket.id.as_deref().unwrap_or("").to_ascii_lowercase();
             // Stable bucket IDs take precedence over human-readable group names.
-            let pool = if id.contains("argon") {
-                2
+            // Never inspect group description: Argon is listed in Gemini's description.
+            let pool = if id.starts_with("gemini-") {
+                0
             } else if id.starts_with("3p-") {
                 1
-            } else if id.starts_with("gemini-") {
-                0
             } else if !id.is_empty() {
                 continue;
-            } else if name.contains("argon") {
-                2
             } else if name.contains("claude") || name.contains("gpt") {
                 1
             } else if name.contains("gemini") {
@@ -1773,16 +1683,15 @@ fn antigravity_usage_from_summary(
                 .as_deref()
             {
                 Some("weekly" | "7d") => true,
-                Some("5h" | "five_hour") if pool != 2 => false,
+                Some("5h" | "five_hour") => false,
                 _ => continue,
             };
-            let Some(section) = antigravity_section_from_summary_bucket(&bucket) else {
+            let Some(section) = antigravity_section_from_bucket(&bucket) else {
                 continue;
             };
             let slot = match pool {
                 0 => &mut result.gemini,
-                1 => &mut result.claude,
-                _ => &mut result.argon,
+                _ => &mut result.claude,
             };
             let usage = slot.get_or_insert_with(missing_antigravity_usage);
             if weekly {
@@ -1792,7 +1701,7 @@ fn antigravity_usage_from_summary(
             }
         }
     }
-    (result.gemini.is_some() || result.claude.is_some() || result.argon.is_some()).then_some(result)
+    (result.gemini.is_some() || result.claude.is_some()).then_some(result)
 }
 
 fn unix_to_system_time(unix_secs: Option<i64>) -> Option<SystemTime> {
@@ -1997,196 +1906,6 @@ fn read_cursor_credentials() -> Option<String> {
         .and_then(serde_json::Value::as_str)
         .filter(|token| !token.is_empty())
         .map(ToOwned::to_owned)
-}
-
-fn read_antigravity_credentials() -> Option<AntigravityTokenData> {
-    let content = read_windows_generic_credential(ANTIGRAVITY_CREDENTIAL_TARGET)?;
-    let auth: AntigravityAuthFile = serde_json::from_str(&content).ok()?;
-    if auth.token.access_token.is_empty() {
-        None
-    } else {
-        Some(auth.token)
-    }
-}
-
-/// Pick the access token for this poll: the stored one while it is valid, else
-/// a token refreshed in memory with the stored refresh token. Falls back to the
-/// stored token (and so to the existing sign-in prompt) when no refresh is
-/// possible.
-fn resolve_antigravity_access(creds: &AntigravityTokenData, now: SystemTime) -> AntigravityAccess {
-    let stored = || AntigravityAccess {
-        access_token: creds.access_token.clone(),
-        project: None,
-    };
-    let expiry = parse_iso8601(creds.expiry.as_deref());
-    if !antigravity_needs_refresh(expiry, now) {
-        return stored();
-    }
-    let Some(refresh_token) = creds.refresh_token.as_deref().filter(|t| !t.is_empty()) else {
-        return stored();
-    };
-    let refresh_fingerprint = token_fingerprint(refresh_token);
-    let client = load_antigravity_oauth_client(refresh_token);
-    let project = client.as_ref().and_then(|client| antigravity_project_hint(client, refresh_token));
-
-    if let Some(cached) = cached_antigravity_token(refresh_fingerprint, now) {
-        return AntigravityAccess {
-            access_token: cached,
-            project,
-        };
-    }
-    let Some(client) = client else {
-        diagnose::log("Antigravity token expired and no OAuth client file found; sign-in required");
-        return stored();
-    };
-    match refresh_antigravity_token(&client, refresh_token, now) {
-        Some((access_token, expires_at)) => {
-            if let Ok(mut cache) = ANTIGRAVITY_TOKEN_CACHE.lock() {
-                *cache = Some(CachedAccessToken {
-                    refresh_fingerprint,
-                    access_token: access_token.clone(),
-                    expires_at,
-                });
-            }
-            diagnose::log("Antigravity access token refreshed in memory");
-            AntigravityAccess {
-                access_token,
-                project,
-            }
-        }
-        None => stored(),
-    }
-}
-
-/// Refresh when the token is expired or within a minute of expiry. A token
-/// without a readable expiry is used as stored.
-fn antigravity_needs_refresh(expiry: Option<SystemTime>, now: SystemTime) -> bool {
-    match expiry {
-        Some(expiry) => now + ANTIGRAVITY_REFRESH_MARGIN >= expiry,
-        None => false,
-    }
-}
-
-fn cached_antigravity_token(refresh_fingerprint: u64, now: SystemTime) -> Option<String> {
-    let cache = ANTIGRAVITY_TOKEN_CACHE.lock().ok()?;
-    cache
-        .as_ref()
-        .filter(|cached| cached.refresh_fingerprint == refresh_fingerprint)
-        .filter(|cached| !antigravity_needs_refresh(Some(cached.expires_at), now))
-        .map(|cached| cached.access_token.clone())
-}
-
-/// The client file's project belongs to the account it was issued for; use it
-/// only when that is the same sign-in as `agy`'s.
-fn antigravity_project_hint(client: &AntigravityOAuthClient, refresh_token: &str) -> Option<String> {
-    (client.refresh_token.as_deref() == Some(refresh_token))
-        .then(|| client.project_id.clone())
-        .flatten()
-        .filter(|project| !project.is_empty())
-}
-
-fn refresh_antigravity_token(
-    client: &AntigravityOAuthClient,
-    refresh_token: &str,
-    now: SystemTime,
-) -> Option<(String, SystemTime)> {
-    let agent = build_agent().ok()?;
-    let token_uri = client
-        .token_uri
-        .as_deref()
-        .filter(|uri| uri.starts_with("https://"))
-        .unwrap_or(ANTIGRAVITY_DEFAULT_TOKEN_URI);
-    let response = agent.post(token_uri).send_form(&[
-        ("client_id", client.client_id.as_str()),
-        ("client_secret", client.client_secret.as_str()),
-        ("refresh_token", refresh_token),
-        ("grant_type", "refresh_token"),
-    ]);
-    let body = match response {
-        Ok(response) => response.into_string().ok()?,
-        Err(ureq::Error::Status(code, _)) => {
-            diagnose::log(format!("Antigravity token refresh returned status {code}"));
-            return None;
-        }
-        Err(error) => {
-            diagnose::log_error("Antigravity token refresh request failed", error);
-            return None;
-        }
-    };
-    let parsed = parse_google_token_response(&body, now);
-    if parsed.is_none() {
-        diagnose::log("unable to parse Antigravity token refresh response");
-    }
-    parsed
-}
-
-fn parse_google_token_response(body: &str, now: SystemTime) -> Option<(String, SystemTime)> {
-    let response: GoogleTokenResponse = serde_json::from_str(body).ok()?;
-    if response.access_token.is_empty() {
-        return None;
-    }
-    // Google access tokens last an hour; assume that if the field is missing.
-    let lifetime = Duration::from_secs(response.expires_in.unwrap_or(3600));
-    Some((response.access_token, now + lifetime))
-}
-
-/// Client file sources, in order: the env var, `antigravity_oauth_client_file`
-/// in settings.json, then T3 Code's per-account `acp_token.json` files.
-fn load_antigravity_oauth_client(refresh_token: &str) -> Option<AntigravityOAuthClient> {
-    let explicit = std::env::var_os(ANTIGRAVITY_CLIENT_FILE_ENV)
-        .map(PathBuf::from)
-        .or_else(antigravity_client_file_from_settings);
-    if let Some(path) = explicit {
-        return read_antigravity_oauth_client(&path);
-    }
-
-    let pattern_root = dirs::home_dir()?
-        .join(".t3")
-        .join("userdata")
-        .join("providers")
-        .join("antigravity");
-    let candidates = std::fs::read_dir(pattern_root)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let path = entry.path().join("antigravity-acp").join("acp_token.json");
-            let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
-            Some((modified, read_antigravity_oauth_client(&path)?))
-        })
-        .collect();
-    select_antigravity_oauth_client(candidates, refresh_token)
-}
-
-fn antigravity_client_file_from_settings() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("APPDATA")?)
-        .join("ClaudeCodeUsageMonitor")
-        .join("settings.json");
-    let settings: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    settings
-        .get("antigravity_oauth_client_file")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
-fn read_antigravity_oauth_client(path: &PathBuf) -> Option<AntigravityOAuthClient> {
-    let client: AntigravityOAuthClient =
-        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    (!client.client_id.is_empty() && !client.client_secret.is_empty()).then_some(client)
-}
-
-/// Prefer the file issued for the same sign-in as `agy`, else the newest one.
-fn select_antigravity_oauth_client(
-    mut candidates: Vec<(SystemTime, AntigravityOAuthClient)>,
-    refresh_token: &str,
-) -> Option<AntigravityOAuthClient> {
-    candidates.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    let matching = candidates
-        .iter()
-        .position(|(_, client)| client.refresh_token.as_deref() == Some(refresh_token));
-    let index = matching.unwrap_or(0);
-    (index < candidates.len()).then(|| candidates.swap_remove(index).1)
 }
 
 fn read_windows_generic_credential(target: &str) -> Option<String> {
@@ -2570,7 +2289,6 @@ pub fn app_is_past_reset(data: &AppUsageData) -> bool {
         || data.codex.as_ref().is_some_and(is_past_reset)
         || data.antigravity.as_ref().is_some_and(is_past_reset)
         || data.antigravity_claude.as_ref().is_some_and(is_past_reset)
-        || data.antigravity_argon.as_ref().is_some_and(is_past_reset)
         || data.grok.as_ref().is_some_and(is_past_reset)
         || data.cursor.as_ref().is_some_and(is_past_reset)
 }
@@ -2602,25 +2320,6 @@ mod tests {
         }
     }
 
-    fn antigravity_client(refresh: Option<&str>, project: Option<&str>) -> AntigravityOAuthClient {
-        AntigravityOAuthClient {
-            client_id: "fixture-client".into(),
-            client_secret: "fixture-secret".into(),
-            token_uri: None,
-            refresh_token: refresh.map(Into::into),
-            project_id: project.map(Into::into),
-        }
-    }
-
-    #[test]
-    fn antigravity_refresh_decision_uses_sixty_second_margin() {
-        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        assert!(!antigravity_needs_refresh(Some(now + Duration::from_secs(61)), now));
-        assert!(antigravity_needs_refresh(Some(now + Duration::from_secs(60)), now));
-        assert!(antigravity_needs_refresh(Some(now - Duration::from_secs(1)), now));
-        assert!(!antigravity_needs_refresh(None, now));
-    }
-
     #[test]
     fn antigravity_agy_expiry_with_offset_and_long_fraction_parses() {
         let expiry = parse_iso8601(Some("2026-11-22T00:39:44.9530961+05:45")).unwrap();
@@ -2629,80 +2328,15 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_credential_fixture_keeps_refresh_fields() {
-        let auth: AntigravityAuthFile = serde_json::from_str(
-            r#"{"token":{"access_token":"a","token_type":"Bearer","refresh_token":"r","expiry":"2026-11-22T00:39:44.9530961+05:45","expires_in":3599},"auth_method":"oauth-personal","id_token_email":"x"}"#,
-        )
-        .unwrap();
-        assert_eq!(auth.token.refresh_token.as_deref(), Some("r"));
-        assert!(parse_iso8601(auth.token.expiry.as_deref()).is_some());
-    }
-
-    #[test]
-    fn google_token_response_parses_and_rejects_errors() {
-        let now = UNIX_EPOCH + Duration::from_secs(1_000);
-        let (token, expires) =
-            parse_google_token_response(r#"{"access_token":"new","expires_in":3599,"token_type":"Bearer"}"#, now)
-                .unwrap();
-        assert_eq!(token, "new");
-        assert_eq!(expires, now + Duration::from_secs(3599));
-        assert!(parse_google_token_response(r#"{"error":"invalid_grant"}"#, now).is_none());
-        assert!(parse_google_token_response(r#"{"access_token":""}"#, now).is_none());
-    }
-
-    #[test]
-    fn antigravity_client_prefers_same_sign_in_then_newest() {
-        let t = |secs| UNIX_EPOCH + Duration::from_secs(secs);
-        let picked = select_antigravity_oauth_client(
-            vec![
-                (t(30), antigravity_client(Some("other"), Some("p-new"))),
-                (t(10), antigravity_client(Some("mine"), Some("p-mine"))),
-            ],
-            "mine",
-        )
-        .unwrap();
-        assert_eq!(picked.project_id.as_deref(), Some("p-mine"));
-
-        let newest = select_antigravity_oauth_client(
-            vec![
-                (t(10), antigravity_client(Some("a"), Some("p-old"))),
-                (t(30), antigravity_client(Some("b"), Some("p-new"))),
-            ],
-            "mine",
-        )
-        .unwrap();
-        assert_eq!(newest.project_id.as_deref(), Some("p-new"));
-        assert!(select_antigravity_oauth_client(Vec::new(), "mine").is_none());
-    }
-
-    #[test]
-    fn antigravity_project_hint_only_for_same_sign_in() {
-        assert_eq!(
-            antigravity_project_hint(&antigravity_client(Some("mine"), Some("p1")), "mine").as_deref(),
-            Some("p1")
-        );
-        assert!(antigravity_project_hint(&antigravity_client(Some("other"), Some("p1")), "mine").is_none());
-        assert!(antigravity_project_hint(&antigravity_client(Some("mine"), Some("")), "mine").is_none());
-    }
-
-    #[test]
-    fn antigravity_valid_token_is_used_without_refresh() {
-        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let creds = AntigravityTokenData {
-            access_token: "stored".into(),
-            refresh_token: Some("r".into()),
-            expiry: Some("2027-01-16T08:00:00Z".into()),
-        };
-        let access = resolve_antigravity_access(&creds, now);
-        assert_eq!(access.access_token, "stored");
-        assert!(access.project.is_none());
-    }
-
-    #[test]
     fn grok_expired_sign_in_is_renewable_and_fingerprint_tracks_it() {
-        let parse = |json: &str| serde_json::from_str::<BTreeMap<String, GrokAuthEntry>>(json).unwrap();
-        let expired = parse(r#"{"https://auth.x.ai::u":{"key":"k","auth_mode":"oidc","user_id":"u","refresh_token":"rt-1","oidc_issuer":"https://auth.x.ai","expires_at":"2020-01-01T00:00:00Z"}}"#);
-        let rotated = parse(r#"{"https://auth.x.ai::u":{"key":"k","auth_mode":"oidc","user_id":"u","refresh_token":"rt-2","oidc_issuer":"https://auth.x.ai","expires_at":"2020-01-01T00:00:00Z"}}"#);
+        let parse =
+            |json: &str| serde_json::from_str::<BTreeMap<String, GrokAuthEntry>>(json).unwrap();
+        let expired = parse(
+            r#"{"https://auth.x.ai::u":{"key":"k","auth_mode":"oidc","user_id":"u","refresh_token":"rt-1","oidc_issuer":"https://auth.x.ai","expires_at":"2020-01-01T00:00:00Z"}}"#,
+        );
+        let rotated = parse(
+            r#"{"https://auth.x.ai::u":{"key":"k","auth_mode":"oidc","user_id":"u","refresh_token":"rt-2","oidc_issuer":"https://auth.x.ai","expires_at":"2020-01-01T00:00:00Z"}}"#,
+        );
         let api_key = parse(r#"{"x":{"key":"k","auth_mode":"api_key","user_id":"u"}}"#);
         let a = grok_expired_sign_in_fingerprint(&expired).unwrap();
         assert_eq!(Some(a), grok_expired_sign_in_fingerprint(&expired));
@@ -2735,7 +2369,9 @@ mod tests {
         let usage = codex_app_server_rate_limits().expect("rate limits");
         println!(
             "session {}% weekly {}% in {:?}",
-            usage.session.percentage, usage.weekly.percentage, started.elapsed()
+            usage.session.percentage,
+            usage.weekly.percentage,
+            started.elapsed()
         );
     }
 
@@ -2749,11 +2385,16 @@ mod tests {
 
         let both = r#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1795540551},"secondary":{"usedPercent":40,"windowDurationMins":10080,"resetsAt":1795540999}}}}"#;
         let usage = codex_usage_from_app_server_line(both).unwrap().unwrap();
-        assert_eq!((usage.session.percentage, usage.weekly.percentage), (12.0, 40.0));
+        assert_eq!(
+            (usage.session.percentage, usage.weekly.percentage),
+            (12.0, 40.0)
+        );
 
         assert_eq!(
-            codex_usage_from_app_server_line(r#"{"id":2,"error":{"code":-32000,"message":"auth"}}"#)
-                .map(|answer| answer.is_none()),
+            codex_usage_from_app_server_line(
+                r#"{"id":2,"error":{"code":-32000,"message":"auth"}}"#
+            )
+            .map(|answer| answer.is_none()),
             Some(true)
         );
         assert!(codex_usage_from_app_server_line(r#"{"id":1,"result":{}}"#).is_none());
@@ -2806,7 +2447,10 @@ mod tests {
         let new_sign_in = r#"{"claudeAiOauth":{"accessToken":"secret-access-2","refreshToken":"secret-refresh-2","expiresAt":1800000999000}}"#;
         let source = || CredentialSource::Windows(PathBuf::from("c"));
         let sig = |content: &str| {
-            claude_sign_in_signature("win:c", parse_credentials(content, source()).unwrap().refresh_key())
+            claude_sign_in_signature(
+                "win:c",
+                parse_credentials(content, source()).unwrap().refresh_key(),
+            )
         };
 
         assert_eq!(sig(base), sig(changed_mcp));
@@ -2818,7 +2462,10 @@ mod tests {
 
     #[test]
     fn claude_refresh_never_runs_a_full_default_session() {
-        assert_eq!(ClaudeRefreshMode::AuthStatus.cli_args(), &["auth", "status", "--json"]);
+        assert_eq!(
+            ClaudeRefreshMode::AuthStatus.cli_args(),
+            &["auth", "status", "--json"]
+        );
         let script = wsl_refresh_script(ClaudeRefreshMode::AuthStatus);
         assert!(script.contains("cd \"$d\""));
         assert!(script.ends_with("auth status --json"));
@@ -3475,118 +3122,146 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_summary_prefers_gemini_group() {
-        let response: AntigravityQuotaSummaryResponse = serde_json::from_str(
-            r#"{
-                "groups": [
-                    {
-                        "displayName": "Claude and GPT models",
-                        "buckets": [
-                            {
-                                "bucketId": "3p-weekly",
-                                "window": "weekly",
-                                "resetTime": "2026-06-20T18:32:02Z",
-                                "remainingFraction": 1
-                            },
-                            {
-                                "bucketId": "3p-5h",
-                                "window": "5h",
-                                "resetTime": "2026-06-13T23:32:02Z",
-                                "remainingFraction": 1
-                            }
-                        ]
-                    },
-                    {
-                        "displayName": "Gemini Models",
-                        "description": "Models within this group: Gemini Flash, Gemini Pro",
-                        "buckets": [
-                            {
-                                "bucketId": "gemini-weekly",
-                                "displayName": "Weekly Limit",
-                                "window": "weekly",
-                                "resetTime": "2026-06-20T17:08:54Z",
-                                "remainingFraction": 0.99304295
-                            },
-                            {
-                                "bucketId": "gemini-5h",
-                                "displayName": "Five Hour Limit",
-                                "window": "5h",
-                                "resetTime": "2026-06-13T22:08:54Z",
-                                "remainingFraction": 0.9582575
-                            }
-                        ]
-                    }
-                ]
-            }"#,
-        )
-        .expect("summary response should deserialize");
+    fn antigravity_agy_output_parses_gemini_and_claude_pools() {
+        let sample = r#"{
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon)",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.9635034799575806,
+                                    "reset_time": "2026-12-23T18:53:49Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.922154426574707,
+                                    "reset_time": "2026-12-17T04:53:49Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.9623722434043884,
+                                    "reset_time": "2026-12-23T18:55:47Z"
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.9541364312171936,
+                                    "reset_time": "2026-12-17T07:55:33Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
 
-        let usage = antigravity_usage_from_summary(response)
-            .expect("quota should parse")
-            .gemini
-            .unwrap();
+        let data = antigravity_usage_from_agy_output(sample).expect("usage should parse");
+        let gemini = data.gemini.expect("gemini pool");
+        assert!((gemini.session.percentage - 7.784557).abs() < 0.001);
+        assert!((gemini.weekly.percentage - 3.649652).abs() < 0.001);
+        assert!(gemini.session.resets_at.is_some());
+        assert!(gemini.weekly.resets_at.is_some());
 
-        assert!((usage.weekly.percentage - 0.695705).abs() < 0.000001);
-        assert!((usage.session.percentage - 4.17425).abs() < 0.000001);
-        assert!(usage.weekly.resets_at.is_some());
-        assert!(usage.session.resets_at.is_some());
+        let claude = data.claude.expect("claude pool");
+        assert!((claude.session.percentage - 4.586357).abs() < 0.001);
+        assert!((claude.weekly.percentage - 3.762776).abs() < 0.001);
+        assert!(claude.session.resets_at.is_some());
+        assert!(claude.weekly.resets_at.is_some());
     }
+
     #[test]
-    fn antigravity_keeps_three_pools_in_any_order() {
-        let groups = serde_json::json!([
-            {"displayName":"Gemini 4 Argon", "buckets":[{"bucketId":"gemini-argon-wtu-weekly","window":"weekly","remainingFraction":0.9528,"resetTime":"2026-11-17T01:00:00Z"}]},
-            {"displayName":"Gemini Models", "buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.9704},{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.8964}]},
-            {"displayName":"Claude and GPT models", "buckets":[{"bucketId":"3p-weekly","window":"weekly","remainingFraction":1.0},{"bucketId":"3p-5h","window":"5h","remainingFraction":0.0}]}
-        ]);
-        for offset in 0..3 {
-            let mut reordered = groups.as_array().unwrap().clone();
-            reordered.rotate_left(offset);
-            let data = antigravity_usage_from_summary(
-                serde_json::from_value(serde_json::json!({"groups":reordered})).unwrap(),
-            )
-            .unwrap();
-            let gemini = data.gemini.unwrap();
-            assert!((gemini.weekly.percentage - 2.96).abs() < 0.00001);
-            assert!((gemini.session.percentage - 10.36).abs() < 0.00001);
-            let claude = data.claude.unwrap();
-            assert_eq!(claude.weekly.percentage, 0.0);
-            assert_eq!(claude.session.percentage, 100.0);
-            let argon = data.argon.unwrap();
-            assert!((argon.weekly.percentage - 4.72).abs() < 0.00001);
-            assert!(argon.weekly.resets_at.is_some());
-            assert!(argon.session.percentage.is_nan());
-            assert!(argon.session.resets_at.is_none());
-        }
+    fn antigravity_agy_output_rejects_error_status() {
+        let error_json = r#"{"status":"ERROR","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.5}]}]}}}"#;
+        assert!(antigravity_usage_from_agy_output(error_json).is_none());
+    }
+
+    #[test]
+    fn antigravity_gemini_group_with_argon_description_maps_to_gemini() {
+        let sample = r#"{
+            "status": "SUCCESS",
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Includes Orchestrator (Argon)",
+                            "buckets": [
+                                {"window": "5h", "remaining_fraction": 0.8}
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let data = antigravity_usage_from_agy_output(sample).expect("should map to gemini");
+        let gemini = data.gemini.expect("gemini pool");
+        assert!((gemini.session.percentage - 20.0).abs() < 0.0001);
+        assert!(gemini.weekly.percentage.is_nan());
+        assert!(data.claude.is_none());
     }
 
     #[test]
     fn antigravity_missing_invalid_and_unknown_buckets_do_not_create_zero_balances() {
         for bucket in [
-            serde_json::json!({"bucketId":"gemini-weekly","window":"weekly"}),
-            serde_json::json!({"bucketId":"gemini-weekly","window":"weekly","remainingFraction":1.5}),
-            serde_json::json!({"bucketId":"unknown","window":"weekly","remainingFraction":1}),
-            serde_json::json!({"bucketId":"gemini-daily","window":"daily","remainingFraction":1}),
-            serde_json::json!({"bucketId":"gemini-argon-5h","window":"5h","remainingFraction":1}),
+            serde_json::json!({"id":"gemini-weekly","window":"weekly"}),
+            serde_json::json!({"id":"gemini-weekly","window":"weekly","remaining_fraction":1.5}),
+            serde_json::json!({"id":"gemini-weekly","window":"weekly","remaining_fraction":-0.1}),
+            serde_json::json!({"id":"unknown","window":"weekly","remaining_fraction":1}),
+            serde_json::json!({"id":"gemini-daily","window":"daily","remaining_fraction":1}),
         ] {
-            assert!(antigravity_usage_from_summary(
-                serde_json::from_value(
-                    serde_json::json!({"groups":[{"displayName":"Gemini", "buckets":[bucket]}]})
-                )
-                .unwrap()
-            )
-            .is_none());
+            let payload = serde_json::json!({
+                "status": "SUCCESS",
+                "command": {
+                    "data": {
+                        "groups": [{"name": "Gemini Models", "buckets": [bucket]}]
+                    }
+                }
+            })
+            .to_string();
+            assert!(antigravity_usage_from_agy_output(&payload).is_none());
         }
+    }
+
+    #[test]
+    fn antigravity_agy_stderr_classifies_auth_and_other_failures() {
+        assert_eq!(
+            classify_agy_usage_failure("Error: Please sign in to continue."),
+            PollError::AuthRequired
+        );
+        assert_eq!(
+            classify_agy_usage_failure("You are not logged into Antigravity."),
+            PollError::AuthRequired
+        );
+        assert_eq!(
+            classify_agy_usage_failure("error: unexpected argument \"usage\" found"),
+            PollError::RequestFailed
+        );
+        assert_eq!(
+            classify_agy_usage_failure("network timeout"),
+            PollError::RequestFailed
+        );
     }
 
     #[test]
     #[ignore = "Uses the signed-in local account for read-only quota verification"]
     fn antigravity_live_quota_smoke() {
         let data = poll_antigravity().expect("local Antigravity quota request should succeed");
-        for (name, usage) in [
-            ("Gemini", data.gemini),
-            ("Claude/GPT", data.claude),
-            ("Argon", data.argon),
-        ] {
+        for (name, usage) in [("Gemini", data.gemini), ("Claude/GPT", data.claude)] {
             match usage {
                 Some(usage) => println!(
                     "{name}: 5h remaining={:.2}%, weekly remaining={:.2}%, resets=({},{})",
@@ -3599,6 +3274,7 @@ mod tests {
             }
         }
     }
+
     #[test]
     fn antigravity_claude_only_is_a_successful_poll() {
         let data = poll_with(
@@ -3621,6 +3297,5 @@ mod tests {
         .expect("Claude/GPT pool is independent of Gemini availability");
         assert!(data.antigravity.is_none());
         assert_eq!(data.antigravity_claude.unwrap().session.percentage, 12.0);
-        assert!(data.antigravity_argon.is_none());
     }
 }

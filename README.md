@@ -175,7 +175,7 @@ What the app reads:
 - Your local Claude Code OAuth credentials from `~/.claude/.credentials.json`
 - If needed, the same credentials file inside an installed WSL distro
 - If Codex is enabled, your local Codex credentials from `$CODEX_HOME/auth.json` or `~/.codex/auth.json`
-- If Antigravity is enabled, your local Antigravity OAuth token from Windows Credential Manager target `gemini:antigravity`
+- If Antigravity is enabled, the monitor runs `agy usage --json` (no model turn, no token usage; `agy` keeps its own sign-in fresh)
 - If Grok is enabled, the local Grok Build credential map from `~/.grok/auth.json` (the selected key and user ID are held in memory only)
 - If Cursor is enabled, the local Cursor Agent access token from `%APPDATA%\Cursor\auth.json`
 
@@ -183,7 +183,7 @@ What the app sends over the network:
 
 - Requests to Anthropic's Claude endpoints to read your usage and rate-limit information
 - Requests to ChatGPT's Codex usage endpoint to read your Codex usage and rate-limit information, if Codex is enabled
-- Requests to Google's Cloud Code / Antigravity endpoints to read your Antigravity quota information, if Antigravity is enabled
+- Antigravity usage is queried through the local `agy` CLI (`agy usage --json`), if Antigravity is enabled
 - Requests to Grok Build's billing endpoint to read weekly credit usage, if Grok is enabled
 - Requests to Cursor's DashboardService endpoint to read monthly plan usage, if Cursor is enabled
 - Requests to GitHub only if you use the app's update check / self-update feature
@@ -224,11 +224,11 @@ Under **Settings → Appearance and width**, each provider/model has **Progress 
 
 ## Antigravity quota pools
 
-The model selector exposes three independent Antigravity choices: **Gemini Flash/Pro**, **Claude/GPT**, and **Gemini 4 Argon**. Gemini Flash/Pro and Claude/GPT each show five-hour and weekly quotas. Argon has a separate weekly quota and leaves the five-hour row empty. All three use the same Antigravity sign-in and one quota request per refresh.
+The model selector exposes two independent Antigravity choices: **Gemini** and **Claude/GPT**. Each shows five-hour and weekly quotas. Both use the same Antigravity sign-in and one `agy usage --json` call per refresh.
 
-Antigravity row numbers show quota remaining to match its usage panel, without an extra text label. Bar fills and tray badges continue to represent **used** quota, consistent with the other providers and high-usage warning colors. Tray tooltips label this distinction. Existing Antigravity selections keep Gemini Flash/Pro enabled; the other pools can be enabled separately.
+Antigravity row numbers show quota remaining to match its usage panel, without an extra text label. Bar fills and tray badges continue to represent **used** quota, consistent with the other providers and high-usage warning colors. Tray tooltips label this distinction. Existing Antigravity selections keep Gemini enabled; Claude/GPT can be enabled separately.
 
-The monitor uses a pinned compatible Antigravity hub quota header: older client headers can silently omit Gemini and Argon pools. Missing pools stay unavailable; they never borrow another pool's quota. If the time-window quota endpoint is unavailable, the monitor reports a failure rather than interpreting ambiguous legacy model quotas as five-hour limits.
+Missing pools stay unavailable; they never borrow another pool's quota.
 
 ## How It Works
 
