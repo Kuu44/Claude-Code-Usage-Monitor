@@ -157,7 +157,6 @@ pub struct Strings {
     pub codex_model: &'static str,
     pub antigravity_model: &'static str,
     pub antigravity_claude_model: &'static str,
-    pub antigravity_argon_model: &'static str,
     pub appearance_width: &'static str,
     pub progress_bars: &'static str,
     pub provider_logo: &'static str,

@@ -235,7 +235,10 @@ fn unix_secs(time: SystemTime) -> i64 {
 }
 
 fn json_u64(value: &serde_json::Value, key: &str) -> u64 {
-    value.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0)
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
 }
 
 fn record_time(value: &serde_json::Value) -> Option<i64> {
@@ -258,7 +261,11 @@ fn parse_claude_line(line: &str) -> Option<(Option<String>, UsageRecord)> {
     let model = message
         .get("model")
         .and_then(serde_json::Value::as_str)
-        .or_else(|| value.get("requestedModel").and_then(serde_json::Value::as_str))
+        .or_else(|| {
+            value
+                .get("requestedModel")
+                .and_then(serde_json::Value::as_str)
+        })
         .unwrap_or("");
 
     let cache_write_total = json_u64(usage, "cache_creation_input_tokens");
@@ -326,7 +333,10 @@ fn parse_codex_line(line: &str, previous: &mut Option<CodexCumulative>) -> Optio
             }
         }
         // First event in the file, or the counter restarted.
-        _ => info.get("last_token_usage").map(cumulative).unwrap_or(total),
+        _ => info
+            .get("last_token_usage")
+            .map(cumulative)
+            .unwrap_or(total),
     };
     *previous = Some(total);
     Some(UsageRecord {
@@ -360,7 +370,8 @@ fn window_totals(
         return WindowTotals::default();
     };
     let totals = |resets_at, duration| {
-        window_bounds(resets_at, duration, now).map(|(start, end)| scanner.totals_between(start, end))
+        window_bounds(resets_at, duration, now)
+            .map(|(start, end)| scanner.totals_between(start, end))
     };
     WindowTotals {
         session: totals(usage.session.resets_at, SESSION_WINDOW),
@@ -438,10 +449,7 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ccum-stats-{name}-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("ccum-stats-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("project").join("subagents")).unwrap();
         dir
@@ -477,7 +485,11 @@ mod tests {
         assert_eq!(totals.cache_read, 3000);
         assert_eq!(totals.cache_write, 900);
         // Per message: 10*4 + 50*20 + 1000*0.2 + 100*5 + 200*8 = 3340 micro-dollars.
-        assert!((totals.cost_usd - 3.0 * 0.003340).abs() < 1e-9, "{}", totals.cost_usd);
+        assert!(
+            (totals.cost_usd - 3.0 * 0.003340).abs() < 1e-9,
+            "{}",
+            totals.cost_usd
+        );
         assert!(!totals.cost_incomplete);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -565,12 +577,27 @@ mod tests {
             )
         };
         let mut previous = None;
-        let first = parse_codex_line(&event("2026-11-22T06:00:00Z", 1000, 400, 50), &mut previous).unwrap();
-        assert_eq!((first.input, first.cache_read, first.output), (600, 400, 50));
-        assert!(parse_codex_line(&event("2026-11-22T06:00:01Z", 1000, 400, 50), &mut previous).is_none());
-        let second = parse_codex_line(&event("2026-11-22T06:05:00Z", 1500, 800, 80), &mut previous).unwrap();
-        assert_eq!((second.input, second.cache_read, second.output), (100, 400, 30));
+        let first =
+            parse_codex_line(&event("2026-11-22T06:00:00Z", 1000, 400, 50), &mut previous).unwrap();
+        assert_eq!(
+            (first.input, first.cache_read, first.output),
+            (600, 400, 50)
+        );
+        assert!(
+            parse_codex_line(&event("2026-11-22T06:00:01Z", 1000, 400, 50), &mut previous)
+                .is_none()
+        );
+        let second =
+            parse_codex_line(&event("2026-11-22T06:05:00Z", 1500, 800, 80), &mut previous).unwrap();
+        assert_eq!(
+            (second.input, second.cache_read, second.output),
+            (100, 400, 30)
+        );
         assert!(second.cost().is_none());
-        assert!(parse_codex_line(r#"{"type":"turn_context","payload":{"model":"x"}}"#, &mut previous).is_none());
+        assert!(parse_codex_line(
+            r#"{"type":"turn_context","payload":{"model":"x"}}"#,
+            &mut previous
+        )
+        .is_none());
     }
 }

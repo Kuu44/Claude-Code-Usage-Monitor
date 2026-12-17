@@ -27,20 +27,20 @@ impl Graphic {
 #[derive(Debug)]
 pub struct Layout {
     pub width: i32,
-    pub graphics: [Graphic; 7],
-    pub text_widths: [i32; 7],
+    pub graphics: [Graphic; 6],
+    pub text_widths: [i32; 6],
     pub label_width: i32,
 }
 
-pub fn layout(requested: Option<i32>, enabled: [bool; 7], logos: [bool; 7]) -> Layout {
-    layout_with_metrics(requested, enabled, logos, [TEXT_WIDTH; 7], 56)
+pub fn layout(requested: Option<i32>, enabled: [bool; 6], logos: [bool; 6]) -> Layout {
+    layout_with_metrics(requested, enabled, logos, [TEXT_WIDTH; 6], 56)
 }
 
 pub fn layout_with_metrics(
     requested: Option<i32>,
-    enabled: [bool; 7],
-    logos: [bool; 7],
-    text_widths: [i32; 7],
+    enabled: [bool; 6],
+    logos: [bool; 6],
+    text_widths: [i32; 6],
     label_width: i32,
 ) -> Layout {
     let count = enabled.iter().filter(|&&on| on).count().max(1) as i32;
@@ -81,8 +81,8 @@ pub fn layout_with_metrics(
     } else {
         0
     };
-    let mut graphics = [Graphic::None; 7];
-    for i in 0..7 {
+    let mut graphics = [Graphic::None; 6];
+    for i in 0..6 {
         if enabled[i] {
             graphics[i] = if bars_fit && !logos[i] {
                 Graphic::Bar(bar_width)
@@ -118,9 +118,9 @@ mod tests {
     #[test]
     fn measured_text_reclaims_padding_and_group_gap_is_one_and_a_half_inner_gaps() {
         assert_eq!(GROUP_GAP * 2, GAP * 3);
-        let enabled = [true, true, false, false, false, false, false];
-        let compact = layout_with_metrics(None, enabled, [false; 7], [18, 55, 0, 0, 0, 0, 0], 12);
-        let fixed = layout(None, enabled, [false; 7]);
+        let enabled = [true, true, false, false, false, false];
+        let compact = layout_with_metrics(None, enabled, [false; 6], [18, 55, 0, 0, 0, 0], 12);
+        let fixed = layout(None, enabled, [false; 6]);
         assert_eq!(
             fixed.width - compact.width,
             (56 - 12) + (80 - 18) + (80 - 55)
@@ -130,13 +130,13 @@ mod tests {
         assert_eq!(compact.graphics[1], Graphic::Bar(44));
     }
     #[test]
-    fn default_bar_choice_is_preserved_among_six_logo_choices() {
-        for bar in 0..7 {
-            let mut logos = [true; 7];
+    fn default_bar_choice_is_preserved_among_five_logo_choices() {
+        for bar in 0..6 {
+            let mut logos = [true; 6];
             logos[bar] = false;
-            let result = layout(None, [true; 7], logos);
+            let result = layout(None, [true; 6], logos);
             assert_eq!(result.graphics[bar], Graphic::Bar(44));
-            for i in 0..7 {
+            for i in 0..6 {
                 if i != bar {
                     assert_eq!(result.graphics[i], Graphic::Logo);
                 }
@@ -146,34 +146,34 @@ mod tests {
     #[test]
     fn narrowing_is_monotonic_and_never_overlaps_fixed_data_columns() {
         for logos in [
-            [false; 7],
-            [true; 7],
-            [true, false, true, false, true, false, true],
+            [false; 6],
+            [true; 6],
+            [true, false, true, false, true, false],
         ] {
-            let enabled = [true; 7];
+            let enabled = [true; 6];
             let mut previous = 0;
             for requested in 0..2200 {
                 let current = layout(Some(requested), enabled, logos);
                 assert!(current.width >= previous);
-                assert!(current.width >= LEADING + GRIP + 7 * TEXT_WIDTH + 6 * GROUP_GAP);
+                assert!(current.width >= LEADING + GRIP + 6 * TEXT_WIDTH + 5 * GROUP_GAP);
                 previous = current.width;
             }
         }
     }
     #[test]
     fn resizing_preserves_data_columns_and_reaches_all_three_stages() {
-        for count in 1..=7 {
-            let mut enabled = [false; 7];
+        for count in 1..=6 {
+            let mut enabled = [false; 6];
             enabled[..count].fill(true);
-            let min = layout(Some(0), enabled, [false; 7]);
+            let min = layout(Some(0), enabled, [false; 6]);
             assert_eq!(
                 min.width,
                 LEADING + GRIP + count as i32 * TEXT_WIDTH + (count as i32 - 1) * GROUP_GAP
             );
             assert!(min.graphics.iter().all(|&g| g == Graphic::None));
-            let icons = layout(Some(min.width + count as i32 * 24), enabled, [false; 7]);
+            let icons = layout(Some(min.width + count as i32 * 24), enabled, [false; 6]);
             assert!(icons.graphics[..count].iter().all(|&g| g == Graphic::Logo));
-            let bars = layout(None, enabled, [false; 7]);
+            let bars = layout(None, enabled, [false; 6]);
             assert!(bars.graphics[..count]
                 .iter()
                 .all(|g| matches!(g, Graphic::Bar(_))));
@@ -182,10 +182,10 @@ mod tests {
     }
     #[test]
     fn independent_logo_preferences_survive_width_changes() {
-        let enabled = [true; 7];
-        let logos = [false, true, false, true, false, true, false];
+        let enabled = [true; 6];
+        let logos = [false, true, false, true, false, true];
         let roomy = layout(Some(2000), enabled, logos);
-        for i in 0..7 {
+        for i in 0..6 {
             assert_eq!(roomy.graphics[i] == Graphic::Logo, logos[i]);
         }
         assert!(layout(Some(-100), enabled, logos)

@@ -19,16 +19,16 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Controls::{
     CloseThemeData, GetThemeColor, OpenThemeData, DRAWITEMSTRUCT, MEASUREITEMSTRUCT,
-    MENU_POPUPBACKGROUND, ODS_CHECKED, ODS_DISABLED, ODS_FOCUS, ODS_GRAYED, ODS_HOTLIGHT,
-    ODS_NOFOCUSRECT, ODS_SELECTED, ODT_MENU, TMT_FILLCOLOR, NMHDR, NMTTDISPINFOW,
-    TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_IDISHWND, TTF_TRACK, TTM_ADDTOOLW,
-    TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATE, TTN_GETDISPINFOW,
-    TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSEHOVER, WM_MOUSELEAVE,
+    MENU_POPUPBACKGROUND, NMHDR, NMTTDISPINFOW, ODS_CHECKED, ODS_DISABLED, ODS_FOCUS, ODS_GRAYED,
+    ODS_HOTLIGHT, ODS_NOFOCUSRECT, ODS_SELECTED, ODT_MENU, TMT_FILLCOLOR, TOOLTIPS_CLASSW,
+    TTF_ABSOLUTE, TTF_IDISHWND, TTF_TRACK, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE,
+    TTM_TRACKPOSITION, TTM_UPDATE, TTN_GETDISPINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    WM_MOUSEHOVER, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_HOVER, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_LEFT, VK_RIGHT,
+    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_LEFT, VK_RIGHT,
 };
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -93,16 +93,12 @@ struct AppState {
     codex_weekly_text: String,
     antigravity_session_percent: f64,
     antigravity_claude_session_percent: f64,
-    antigravity_argon_session_percent: f64,
     antigravity_session_text: String,
     antigravity_claude_session_text: String,
-    antigravity_argon_session_text: String,
     antigravity_weekly_percent: f64,
     antigravity_claude_weekly_percent: f64,
-    antigravity_argon_weekly_percent: f64,
     antigravity_weekly_text: String,
     antigravity_claude_weekly_text: String,
-    antigravity_argon_weekly_text: String,
     grok_session_percent: f64,
     grok_session_text: String,
     grok_weekly_percent: f64,
@@ -115,7 +111,6 @@ struct AppState {
     show_codex: bool,
     show_antigravity: bool,
     show_antigravity_claude: bool,
-    show_antigravity_argon: bool,
     show_grok: bool,
     show_cursor: bool,
     claude_code_auth_required: bool,
@@ -144,7 +139,7 @@ struct AppState {
     resize_start_width: i32,
     resize_start_left: i32,
     widget_width: Option<i32>,
-    logo_modes: [bool; 7],
+    logo_modes: [bool; 6],
     drag_start_mouse_x: i32,
     drag_start_client_x: i32,
     drag_start_offset: i32,
@@ -213,7 +208,6 @@ const IDM_MODEL_ANTIGRAVITY: u16 = 62;
 const IDM_MODEL_GROK: u16 = 63;
 const IDM_MODEL_CURSOR: u16 = 64;
 const IDM_MODEL_ANTIGRAVITY_CLAUDE: u16 = 65;
-const IDM_MODEL_ANTIGRAVITY_ARGON: u16 = 66;
 const IDM_LOGIN_CLAUDE_CODE: u16 = 80;
 const IDM_LOGIN_CODEX: u16 = 81;
 const IDM_LOGIN_ANTIGRAVITY: u16 = 82;
@@ -406,8 +400,8 @@ struct SettingsFile {
     tray_offset: i32,
     #[serde(default)]
     widget_width: Option<i32>,
-    #[serde(default)]
-    logo_modes: [bool; 7],
+    #[serde(default, deserialize_with = "deserialize_logo_modes")]
+    logo_modes: [bool; 6],
     #[serde(default)]
     taskbar_index: usize,
     #[serde(default)]
@@ -429,15 +423,21 @@ struct SettingsFile {
     #[serde(default)]
     show_antigravity_claude: bool,
     #[serde(default)]
-    show_antigravity_argon: bool,
-    #[serde(default)]
     show_grok: bool,
     #[serde(default)]
     show_cursor: bool,
-    /// Optional path to an OAuth client file for refreshing the Antigravity
-    /// sign-in (read by the poller; kept here so saving settings preserves it).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    antigravity_oauth_client_file: Option<String>,
+}
+
+fn deserialize_logo_modes<'de, D>(deserializer: D) -> Result<[bool; 6], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut modes = <Vec<bool> as serde::Deserialize>::deserialize(deserializer)?;
+    // Migrate 7-slot settings by dropping index 4 (the retired Argon pool).
+    if modes.len() == 7 {
+        modes.remove(4);
+    }
+    Ok(modes.try_into().unwrap_or([false; 6]))
 }
 
 impl Default for SettingsFile {
@@ -445,7 +445,7 @@ impl Default for SettingsFile {
         Self {
             tray_offset: 0,
             widget_width: None,
-            logo_modes: [false; 7],
+            logo_modes: [false; 6],
             taskbar_index: 0,
             taskbar_side: TaskbarSide::default(),
             poll_interval_ms: default_poll_interval(),
@@ -456,10 +456,8 @@ impl Default for SettingsFile {
             show_codex: false,
             show_antigravity: false,
             show_antigravity_claude: false,
-            show_antigravity_argon: false,
             show_grok: false,
             show_cursor: false,
-            antigravity_oauth_client_file: None,
         }
     }
 }
@@ -489,7 +487,6 @@ fn enforce_provider_invariant(settings: &mut SettingsFile) {
         && !settings.show_codex
         && !settings.show_antigravity
         && !settings.show_antigravity_claude
-        && !settings.show_antigravity_argon
         && !settings.show_grok
         && !settings.show_cursor
     {
@@ -536,10 +533,8 @@ fn save_state_settings() {
             show_codex: s.show_codex,
             show_antigravity: s.show_antigravity,
             show_antigravity_claude: s.show_antigravity_claude,
-            show_antigravity_argon: s.show_antigravity_argon,
             show_grok: s.show_grok,
             show_cursor: s.show_cursor,
-            antigravity_oauth_client_file: load_settings().antigravity_oauth_client_file,
         });
     }
 }
@@ -633,13 +628,6 @@ fn tray_icon_data_from_state() -> Vec<tray_icon::TrayIconData> {
                     s.language.strings().antigravity_claude_model,
                     false,
                 ),
-                (
-                    s.show_antigravity_argon,
-                    tray_icon::TrayIconKind::AntigravityArgon,
-                    s.data.as_ref().and_then(|d| d.antigravity_argon.as_ref()),
-                    s.language.strings().antigravity_argon_model,
-                    true,
-                ),
             ] {
                 if enabled {
                     icons.push(antigravity_tray_data(
@@ -713,13 +701,6 @@ fn tray_icon_data_from_state() -> Vec<tray_icon::TrayIconData> {
                     kind: tray_icon::TrayIconKind::AntigravityClaude,
                     percent: None,
                     tooltip: s.language.strings().antigravity_claude_model.to_string(),
-                });
-            }
-            if s.show_antigravity_argon {
-                icons.push(tray_icon::TrayIconData {
-                    kind: tray_icon::TrayIconKind::AntigravityArgon,
-                    percent: None,
-                    tooltip: s.language.strings().antigravity_argon_model.to_string(),
                 });
             }
             if s.show_grok {
@@ -954,15 +935,6 @@ fn refresh_usage_texts(state: &mut AppState) {
         state.show_antigravity_claude,
         data.and_then(|data| data.antigravity_claude.as_ref()),
         false,
-        strings,
-    );
-    (
-        state.antigravity_argon_session_text,
-        state.antigravity_argon_weekly_text,
-    ) = antigravity_usage_texts(
-        state.show_antigravity_argon,
-        data.and_then(|data| data.antigravity_argon.as_ref()),
-        true,
         strings,
     );
     (state.grok_session_text, state.grok_weekly_text) = provider_usage_texts(
@@ -1568,7 +1540,6 @@ fn active_model_count(
     show_codex: bool,
     show_antigravity: bool,
     show_antigravity_claude: bool,
-    show_antigravity_argon: bool,
     show_grok: bool,
     show_cursor: bool,
 ) -> i32 {
@@ -1576,13 +1547,12 @@ fn active_model_count(
         + show_codex as i32
         + show_antigravity as i32
         + show_antigravity_claude as i32
-        + show_antigravity_argon as i32
         + show_grok as i32
         + show_cursor as i32)
         .max(1)
 }
 
-fn toggle_provider_enabled(flags: &mut [bool; 7], index: usize) {
+fn toggle_provider_enabled(flags: &mut [bool; 6], index: usize) {
     let Some(enabled) = flags.get(index).copied() else {
         return;
     };
@@ -1602,7 +1572,7 @@ struct ModelMenuEntry {
 
 fn model_menu_entries(
     strings: Strings,
-    enabled: [bool; 7],
+    enabled: [bool; 6],
     auth_required: [bool; 5],
 ) -> Vec<ModelMenuEntry> {
     let providers = [
@@ -1635,13 +1605,6 @@ fn model_menu_entries(
             strings.login_to_antigravity,
         ),
         (
-            Provider::Antigravity,
-            IDM_MODEL_ANTIGRAVITY_ARGON,
-            strings.antigravity_argon_model,
-            IDM_LOGIN_ANTIGRAVITY,
-            strings.login_to_antigravity,
-        ),
-        (
             Provider::Grok,
             IDM_MODEL_GROK,
             strings.grok_model,
@@ -1668,7 +1631,7 @@ fn model_menu_entries(
             provider: Some(provider),
         });
         if enabled[index]
-            && auth_required[[0, 1, 2, 2, 2, 3, 4][index]]
+            && auth_required[[0, 1, 2, 2, 3, 4][index]]
             && !entries.iter().any(|entry| entry.id == login_id)
         {
             entries.push(ModelMenuEntry {
@@ -1963,9 +1926,7 @@ fn provider_for_model_id(id: u16) -> Option<Provider> {
     match id {
         IDM_MODEL_CLAUDE_CODE => Some(Provider::Claude),
         IDM_MODEL_CODEX => Some(Provider::Codex),
-        IDM_MODEL_ANTIGRAVITY | IDM_MODEL_ANTIGRAVITY_CLAUDE | IDM_MODEL_ANTIGRAVITY_ARGON => {
-            Some(Provider::Antigravity)
-        }
+        IDM_MODEL_ANTIGRAVITY | IDM_MODEL_ANTIGRAVITY_CLAUDE => Some(Provider::Antigravity),
         IDM_MODEL_GROK => Some(Provider::Grok),
         IDM_MODEL_CURSOR => Some(Provider::Cursor),
         _ => None,
@@ -2443,28 +2404,27 @@ fn top_window_label(
     }
 }
 
-fn enabled_models(s: &AppState) -> [bool; 7] {
+fn enabled_models(s: &AppState) -> [bool; 6] {
     [
         s.show_claude_code,
         s.show_codex,
         s.show_antigravity,
         s.show_antigravity_claude,
-        s.show_antigravity_argon,
         s.show_grok,
         s.show_cursor,
     ]
 }
 
 fn total_widget_width_for(active_models: i32) -> i32 {
-    let mut enabled = [false; 7];
-    enabled[..active_models.clamp(1, 7) as usize].fill(true);
-    sc(crate::widget_layout::layout(None, enabled, [false; 7]).width)
+    let mut enabled = [false; 6];
+    enabled[..active_models.clamp(1, 6) as usize].fill(true);
+    sc(crate::widget_layout::layout(None, enabled, [false; 6]).width)
 }
 
 // Measure the same font and strings used by both render paths. Use the wider
 // of the two rows so the provider columns stay aligned, without 80px padding.
 fn measured_layout(state: &AppState, requested: Option<i32>) -> crate::widget_layout::Layout {
-    let mut widths = [0; 7];
+    let mut widths = [0; 6];
     let rows = [
         (&state.session_text, &state.weekly_text),
         (&state.codex_session_text, &state.codex_weekly_text),
@@ -2475,10 +2435,6 @@ fn measured_layout(state: &AppState, requested: Option<i32>) -> crate::widget_la
         (
             &state.antigravity_claude_session_text,
             &state.antigravity_claude_weekly_text,
-        ),
-        (
-            &state.antigravity_argon_session_text,
-            &state.antigravity_argon_weekly_text,
         ),
         (&state.grok_session_text, &state.grok_weekly_text),
         (&state.cursor_session_text, &state.cursor_weekly_text),
@@ -2622,7 +2578,12 @@ unsafe fn create_hover_tooltip(owner: HWND, hinstance: HINSTANCE) {
         added.0 != 0,
         tool.cbSize
     ));
-    SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, WPARAM(0), LPARAM(sc(460) as isize));
+    SendMessageW(
+        tooltip,
+        TTM_SETMAXTIPWIDTH,
+        WPARAM(0),
+        LPARAM(sc(460) as isize),
+    );
     TOOLTIP_TOOL_SIZE.store(tool.cbSize, Ordering::Relaxed);
     TOOLTIP_HWND.store(tooltip.0 as isize, Ordering::Relaxed);
 }
@@ -2631,7 +2592,7 @@ unsafe fn create_hover_tooltip(owner: HWND, hinstance: HINSTANCE) {
 fn hover_column_at(
     client_x: i32,
     layout: &crate::widget_layout::Layout,
-    enabled: [bool; 7],
+    enabled: [bool; 6],
 ) -> Option<usize> {
     let mut column_x = sc(LEFT_DIVIDER_W)
         + sc(DIVIDER_RIGHT_MARGIN)
@@ -2667,7 +2628,6 @@ fn update_hover_column(hwnd: HWND, client_x: i32) {
                 s.show_codex,
                 s.show_antigravity,
                 s.show_antigravity_claude,
-                s.show_antigravity_argon,
                 s.show_grok,
                 s.show_cursor,
             ];
@@ -2986,7 +2946,6 @@ pub fn run() {
             settings.show_codex,
             settings.show_antigravity,
             settings.show_antigravity_claude,
-            settings.show_antigravity_argon,
             settings.show_grok,
             settings.show_cursor,
         );
@@ -3051,16 +3010,12 @@ pub fn run() {
                 codex_weekly_text: String::new(),
                 antigravity_session_percent: 0.0,
                 antigravity_claude_session_percent: 0.0,
-                antigravity_argon_session_percent: 0.0,
                 antigravity_session_text: String::new(),
                 antigravity_claude_session_text: String::new(),
-                antigravity_argon_session_text: String::new(),
                 antigravity_weekly_percent: 0.0,
                 antigravity_claude_weekly_percent: 0.0,
-                antigravity_argon_weekly_percent: 0.0,
                 antigravity_weekly_text: String::new(),
                 antigravity_claude_weekly_text: String::new(),
-                antigravity_argon_weekly_text: String::new(),
                 grok_session_percent: 0.0,
                 grok_session_text: String::new(),
                 grok_weekly_percent: 0.0,
@@ -3073,7 +3028,6 @@ pub fn run() {
                 show_codex: settings.show_codex,
                 show_antigravity: settings.show_antigravity,
                 show_antigravity_claude: settings.show_antigravity_claude,
-                show_antigravity_argon: settings.show_antigravity_argon,
                 show_grok: settings.show_grok,
                 show_cursor: settings.show_cursor,
                 claude_code_auth_required: false,
@@ -3208,16 +3162,12 @@ fn render_layered() {
         codex_weekly_text,
         antigravity_session_pct,
         antigravity_claude_session_pct,
-        antigravity_argon_session_pct,
         antigravity_session_text,
         antigravity_claude_session_text,
-        antigravity_argon_session_text,
         antigravity_weekly_pct,
         antigravity_claude_weekly_pct,
-        antigravity_argon_weekly_pct,
         antigravity_weekly_text,
         antigravity_claude_weekly_text,
-        antigravity_argon_weekly_text,
         grok_session_pct,
         grok_session_text,
         grok_weekly_pct,
@@ -3230,7 +3180,6 @@ fn render_layered() {
         show_codex,
         show_antigravity,
         show_antigravity_claude,
-        show_antigravity_argon,
         show_grok,
         show_cursor,
     ) = {
@@ -3251,16 +3200,12 @@ fn render_layered() {
                 s.codex_weekly_text.clone(),
                 s.antigravity_session_percent,
                 s.antigravity_claude_session_percent,
-                s.antigravity_argon_session_percent,
                 s.antigravity_session_text.clone(),
                 s.antigravity_claude_session_text.clone(),
-                s.antigravity_argon_session_text.clone(),
                 s.antigravity_weekly_percent,
                 s.antigravity_claude_weekly_percent,
-                s.antigravity_argon_weekly_percent,
                 s.antigravity_weekly_text.clone(),
                 s.antigravity_claude_weekly_text.clone(),
-                s.antigravity_argon_weekly_text.clone(),
                 s.grok_session_percent,
                 s.grok_session_text.clone(),
                 s.grok_weekly_percent,
@@ -3273,7 +3218,6 @@ fn render_layered() {
                 s.show_codex,
                 s.show_antigravity,
                 s.show_antigravity_claude,
-                s.show_antigravity_argon,
                 s.show_grok,
                 s.show_cursor,
             ),
@@ -3368,16 +3312,12 @@ fn render_layered() {
             &codex_weekly_text,
             antigravity_session_pct,
             antigravity_claude_session_pct,
-            antigravity_argon_session_pct,
             &antigravity_session_text,
             &antigravity_claude_session_text,
-            &antigravity_argon_session_text,
             antigravity_weekly_pct,
             antigravity_claude_weekly_pct,
-            antigravity_argon_weekly_pct,
             &antigravity_weekly_text,
             &antigravity_claude_weekly_text,
-            &antigravity_argon_weekly_text,
             grok_session_pct,
             &grok_session_text,
             grok_weekly_pct,
@@ -3390,7 +3330,6 @@ fn render_layered() {
             show_codex,
             show_antigravity,
             show_antigravity_claude,
-            show_antigravity_argon,
             show_grok,
             show_cursor,
             &codex_accent,
@@ -3466,16 +3405,12 @@ fn paint_content(
     codex_weekly_text: &str,
     antigravity_session_pct: f64,
     antigravity_claude_session_pct: f64,
-    antigravity_argon_session_pct: f64,
     antigravity_session_text: &str,
     antigravity_claude_session_text: &str,
-    antigravity_argon_session_text: &str,
     antigravity_weekly_pct: f64,
     antigravity_claude_weekly_pct: f64,
-    antigravity_argon_weekly_pct: f64,
     antigravity_weekly_text: &str,
     antigravity_claude_weekly_text: &str,
-    antigravity_argon_weekly_text: &str,
     grok_session_pct: f64,
     grok_session_text: &str,
     grok_weekly_pct: f64,
@@ -3488,7 +3423,6 @@ fn paint_content(
     show_codex: bool,
     show_antigravity: bool,
     show_antigravity_claude: bool,
-    show_antigravity_argon: bool,
     show_grok: bool,
     show_cursor: bool,
     codex_accent: &Color,
@@ -3604,8 +3538,6 @@ fn paint_content(
             antigravity_session_text,
             antigravity_claude_session_pct,
             antigravity_claude_session_text,
-            antigravity_argon_session_pct,
-            antigravity_argon_session_text,
             grok_session_pct,
             grok_session_text,
             cursor_session_pct,
@@ -3614,7 +3546,6 @@ fn paint_content(
             show_codex,
             show_antigravity,
             show_antigravity_claude,
-            show_antigravity_argon,
             show_grok,
             show_cursor,
             accent,
@@ -3640,8 +3571,6 @@ fn paint_content(
             antigravity_weekly_text,
             antigravity_claude_weekly_pct,
             antigravity_claude_weekly_text,
-            antigravity_argon_weekly_pct,
-            antigravity_argon_weekly_text,
             grok_weekly_pct,
             grok_weekly_text,
             cursor_weekly_pct,
@@ -3650,7 +3579,6 @@ fn paint_content(
             show_codex,
             show_antigravity,
             show_antigravity_claude,
-            show_antigravity_argon,
             show_grok,
             show_cursor,
             accent,
@@ -3673,7 +3601,6 @@ fn do_poll(send_hwnd: SendHwnd) {
         show_codex,
         show_antigravity,
         show_antigravity_claude,
-        show_antigravity_argon,
         show_grok,
         show_cursor,
     ) = {
@@ -3686,18 +3613,17 @@ fn do_poll(send_hwnd: SendHwnd) {
                     s.show_codex,
                     s.show_antigravity,
                     s.show_antigravity_claude,
-                    s.show_antigravity_argon,
                     s.show_grok,
                     s.show_cursor,
                 )
             })
-            .unwrap_or((true, false, false, false, false, false, false))
+            .unwrap_or((true, false, false, false, false, false))
     };
 
     match poller::poll(
         show_claude_code,
         show_codex,
-        show_antigravity || show_antigravity_claude || show_antigravity_argon,
+        show_antigravity || show_antigravity_claude,
         show_grok,
         show_cursor,
     ) {
@@ -3732,13 +3658,6 @@ fn do_poll(send_hwnd: SendHwnd) {
                 } else if s.show_antigravity_claude {
                     s.antigravity_claude_session_percent = 0.0;
                     s.antigravity_claude_weekly_percent = 0.0;
-                }
-                if let Some(antigravity_argon) = data.antigravity_argon.as_ref() {
-                    s.antigravity_argon_session_percent = antigravity_argon.session.percentage;
-                    s.antigravity_argon_weekly_percent = antigravity_argon.weekly.percentage;
-                } else if s.show_antigravity_argon {
-                    s.antigravity_argon_session_percent = 0.0;
-                    s.antigravity_argon_weekly_percent = 0.0;
                 }
                 if let Some(grok) = data.grok.as_ref() {
                     s.grok_session_percent = 0.0;
@@ -3865,19 +3784,15 @@ fn do_poll(send_hwnd: SendHwnd) {
                                 s.language.strings().codex_token_expired_title,
                                 s.language.strings().codex_token_expired_body,
                             )
-                        } else if (s.show_antigravity
-                            || s.show_antigravity_claude
-                            || s.show_antigravity_argon)
+                        } else if (s.show_antigravity || s.show_antigravity_claude)
                             && s.antigravity_auth_required
                         {
                             (
                                 s.language.strings(),
                                 if s.show_antigravity {
                                     tray_icon::TrayIconKind::Antigravity
-                                } else if s.show_antigravity_claude {
-                                    tray_icon::TrayIconKind::AntigravityClaude
                                 } else {
-                                    tray_icon::TrayIconKind::AntigravityArgon
+                                    tray_icon::TrayIconKind::AntigravityClaude
                                 },
                                 s.language.strings().antigravity_token_expired_title,
                                 s.language.strings().antigravity_token_expired_body,
@@ -3910,18 +3825,13 @@ fn do_poll(send_hwnd: SendHwnd) {
                                 s.language.strings().codex_token_expired_title,
                                 s.language.strings().codex_token_expired_body,
                             )
-                        } else if s.show_antigravity
-                            || s.show_antigravity_claude
-                            || s.show_antigravity_argon
-                        {
+                        } else if s.show_antigravity || s.show_antigravity_claude {
                             (
                                 s.language.strings(),
                                 if s.show_antigravity {
                                     tray_icon::TrayIconKind::Antigravity
-                                } else if s.show_antigravity_claude {
-                                    tray_icon::TrayIconKind::AntigravityClaude
                                 } else {
-                                    tray_icon::TrayIconKind::AntigravityArgon
+                                    tray_icon::TrayIconKind::AntigravityClaude
                                 },
                                 s.language.strings().antigravity_token_expired_title,
                                 s.language.strings().antigravity_token_expired_body,
@@ -4006,9 +3916,6 @@ fn schedule_countdown_timer() {
             .as_ref()
             .and_then(|usage| poller::time_until_display_change(usage.session.resets_at)),
         data.antigravity_claude
-            .as_ref()
-            .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
-        data.antigravity_argon
             .as_ref()
             .and_then(|usage| poller::time_until_display_change(usage.weekly.resets_at)),
         data.grok
@@ -4682,7 +4589,7 @@ unsafe extern "system" fn wnd_proc(
         WM_COMMAND => {
             let id = wparam.0 as u16;
             match id {
-                200..=213 => {
+                200..=211 => {
                     {
                         let mut state = lock_state();
                         if let Some(s) = state.as_mut() {
@@ -4835,7 +4742,6 @@ unsafe extern "system" fn wnd_proc(
                 | IDM_MODEL_CODEX
                 | IDM_MODEL_ANTIGRAVITY
                 | IDM_MODEL_ANTIGRAVITY_CLAUDE
-                | IDM_MODEL_ANTIGRAVITY_ARGON
                 | IDM_MODEL_GROK
                 | IDM_MODEL_CURSOR => {
                     {
@@ -4846,7 +4752,6 @@ unsafe extern "system" fn wnd_proc(
                                 s.show_codex,
                                 s.show_antigravity,
                                 s.show_antigravity_claude,
-                                s.show_antigravity_argon,
                                 s.show_grok,
                                 s.show_cursor,
                             ];
@@ -4855,9 +4760,8 @@ unsafe extern "system" fn wnd_proc(
                                 IDM_MODEL_CODEX => 1,
                                 IDM_MODEL_ANTIGRAVITY => 2,
                                 IDM_MODEL_ANTIGRAVITY_CLAUDE => 3,
-                                IDM_MODEL_ANTIGRAVITY_ARGON => 4,
-                                IDM_MODEL_GROK => 5,
-                                IDM_MODEL_CURSOR => 6,
+                                IDM_MODEL_GROK => 4,
+                                IDM_MODEL_CURSOR => 5,
                                 _ => return LRESULT(0),
                             };
                             toggle_provider_enabled(&mut flags, index);
@@ -4866,7 +4770,6 @@ unsafe extern "system" fn wnd_proc(
                                 &mut s.show_codex,
                                 &mut s.show_antigravity,
                                 &mut s.show_antigravity_claude,
-                                &mut s.show_antigravity_argon,
                                 &mut s.show_grok,
                                 &mut s.show_cursor,
                             ]
@@ -4881,8 +4784,6 @@ unsafe extern "system" fn wnd_proc(
                             s.antigravity_weekly_text = "...".to_string();
                             s.antigravity_claude_session_text = "...".into();
                             s.antigravity_claude_weekly_text = "...".into();
-                            s.antigravity_argon_session_text.clear();
-                            s.antigravity_argon_weekly_text = "...".into();
                             s.grok_session_text.clear();
                             s.grok_weekly_text = "...".to_string();
                             s.cursor_session_text.clear();
@@ -5036,9 +4937,9 @@ mod tests {
         MenuItemVisualState, MenuTextColor, ModelMenuCharAction, ModelMenuCharMatch,
         OwnerDrawMenuStorage, SettingsFile, IDM_LOGIN_ANTIGRAVITY, IDM_LOGIN_CLAUDE_CODE,
         IDM_LOGIN_CODEX, IDM_LOGIN_CURSOR, IDM_LOGIN_GROK, IDM_MODEL_ANTIGRAVITY,
-        IDM_MODEL_ANTIGRAVITY_ARGON, IDM_MODEL_ANTIGRAVITY_CLAUDE, IDM_MODEL_CLAUDE_CODE,
-        IDM_MODEL_CODEX, IDM_MODEL_CURSOR, IDM_MODEL_GROK, IDM_MONITOR_BASE, IDM_MONITOR_MAX,
-        MNC_EXECUTE, MNC_SELECT, ODS_DISABLED, ODS_HOTLIGHT, ODS_SELECTED,
+        IDM_MODEL_ANTIGRAVITY_CLAUDE, IDM_MODEL_CLAUDE_CODE, IDM_MODEL_CODEX, IDM_MODEL_CURSOR,
+        IDM_MODEL_GROK, IDM_MONITOR_BASE, IDM_MONITOR_MAX, MNC_EXECUTE, MNC_SELECT, ODS_DISABLED,
+        ODS_HOTLIGHT, ODS_SELECTED,
     };
     use crate::models::AppUsageData;
     use crate::native_interop::{self, Color, Provider, ProviderColorRole};
@@ -5109,13 +5010,26 @@ mod tests {
     fn compact_preferences_roundtrip_and_old_settings_keep_bars() {
         let mut settings: SettingsFile = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.widget_width, None);
-        assert_eq!(settings.logo_modes, [false; 7]);
+        assert_eq!(settings.logo_modes, [false; 6]);
         settings.widget_width = Some(600);
-        settings.logo_modes = [true, false, true, false, true, false, true];
+        settings.logo_modes = [true, false, true, false, true, false];
         let restored: SettingsFile =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(restored.widget_width, Some(600));
         assert_eq!(restored.logo_modes, settings.logo_modes);
+    }
+
+    #[test]
+    fn seven_slot_settings_migrate_to_six_and_preserve_other_fields() {
+        let legacy = r#"{
+            "logo_modes": [true, false, true, false, true, true, false],
+            "show_codex": true,
+            "show_antigravity_argon": true,
+            "antigravity_oauth_client_file": "C:\\example\\acp_token.json"
+        }"#;
+        let settings: SettingsFile = serde_json::from_str(legacy).unwrap();
+        assert!(settings.show_codex);
+        assert_eq!(settings.logo_modes, [true, false, true, false, true, false]);
     }
 
     #[test]
@@ -5155,21 +5069,17 @@ mod tests {
         let mut old: SettingsFile =
             serde_json::from_str(r#"{"show_claude_code":false,"show_antigravity":true}"#).unwrap();
         assert!(old.show_antigravity);
-        assert!(!old.show_antigravity_claude && !old.show_antigravity_argon);
+        assert!(!old.show_antigravity_claude);
         old.show_antigravity = false;
         old.show_antigravity_claude = true;
-        old.show_antigravity_argon = true;
         let mut restored: SettingsFile =
             serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
         enforce_provider_invariant(&mut restored);
         assert!(!restored.show_claude_code && !restored.show_antigravity);
-        assert!(restored.show_antigravity_claude && restored.show_antigravity_argon);
-        restored.show_antigravity_claude = false;
-        enforce_provider_invariant(&mut restored);
-        assert!(!restored.show_claude_code && restored.show_antigravity_argon);
+        assert!(restored.show_antigravity_claude);
         assert_eq!(
-            super::active_model_count(true, true, true, true, true, true, true),
-            7
+            super::active_model_count(true, true, true, true, true, true),
+            6
         );
     }
 
@@ -5206,46 +5116,10 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_argon_has_no_top_during_success_loading_or_failure() {
-        let strings = crate::localization::LanguageId::English.strings();
-        let usage = crate::models::UsageData {
-            session: crate::models::UsageSection {
-                percentage: 82.0,
-                resets_at: None,
-            },
-            weekly: crate::models::UsageSection {
-                percentage: 23.0,
-                resets_at: None,
-            },
-        };
-        for data in [None, Some(&usage)] {
-            let (top, bottom) = super::antigravity_usage_texts(true, data, true, strings);
-            assert!(top.is_empty());
-            assert!(!bottom.is_empty());
-        }
-        for text in ["...", "!", "stale 18%"] {
-            let slots = usage_slot_draw_states(
-                true, false, false, false, false, true, false, false, "", "", "", "", text, "", "",
-            );
-            assert_eq!(slots, [false; 7]);
-        }
-        let missing = crate::models::UsageData {
-            session: crate::models::UsageSection {
-                percentage: f64::NAN,
-                resets_at: None,
-            },
-            weekly: usage.weekly.clone(),
-        };
-        let rows = super::antigravity_usage_texts(true, Some(&missing), false, strings);
-        assert!(rows.0.is_empty());
-        assert_eq!(rows.1, "77%");
-    }
-
-    #[test]
     fn antigravity_each_selection_shares_one_login_and_provider_color() {
         let strings = crate::localization::LanguageId::English.strings();
-        for index in 2..=4 {
-            let mut flags = [false; 7];
+        for index in 2..=3 {
+            let mut flags = [false; 6];
             flags[index] = true;
             let entries = model_menu_entries(strings, flags, [false, false, true, false, false]);
             assert_eq!(
@@ -5267,7 +5141,7 @@ mod tests {
         }
         let entries = model_menu_entries(
             strings,
-            [false, false, true, true, true, false, false],
+            [false, false, true, true, false, false],
             [false, false, true, false, false],
         );
         assert_eq!(
@@ -5277,11 +5151,11 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(entries.iter().filter(|e| e.checked).count(), 3);
+        assert_eq!(entries.iter().filter(|e| e.checked).count(), 2);
     }
 
     #[test]
-    fn antigravity_tray_keeps_used_values_and_argon_uses_weekly() {
+    fn antigravity_tray_keeps_used_values_and_handles_missing_session() {
         let strings = crate::localization::LanguageId::English.strings();
         let mut usage = crate::models::UsageData {
             session: crate::models::UsageSection {
@@ -5293,16 +5167,6 @@ mod tests {
                 resets_at: None,
             },
         };
-        let argon = super::antigravity_tray_data(
-            tray_icon::TrayIconKind::AntigravityArgon,
-            strings.antigravity_argon_model,
-            Some(&usage),
-            true,
-            strings,
-        );
-        assert_eq!(argon.percent, Some(23.0));
-        assert!(argon.tooltip.contains("23% used / 77%"));
-        assert!(!argon.tooltip.contains("5h"));
         let gemini = super::antigravity_tray_data(
             tray_icon::TrayIconKind::Antigravity,
             strings.antigravity_model,
@@ -5349,7 +5213,6 @@ mod tests {
             IDM_MODEL_CODEX,
             IDM_MODEL_ANTIGRAVITY,
             IDM_MODEL_ANTIGRAVITY_CLAUDE,
-            IDM_MODEL_ANTIGRAVITY_ARGON,
             IDM_MODEL_GROK,
             IDM_MODEL_CURSOR,
             IDM_LOGIN_CLAUDE_CODE,
@@ -5403,39 +5266,39 @@ mod tests {
 
     #[test]
     fn at_least_one_provider_stays_enabled() {
-        let mut flags = [true, false, false, false, false, false, false];
+        let mut flags = [true, false, false, false, false, false];
         toggle_provider_enabled(&mut flags, 0);
-        assert_eq!(flags, [true, false, false, false, false, false, false]);
+        assert_eq!(flags, [true, false, false, false, false, false]);
 
-        toggle_provider_enabled(&mut flags, 6);
-        assert_eq!(flags, [true, false, false, false, false, false, true]);
+        toggle_provider_enabled(&mut flags, 5);
+        assert_eq!(flags, [true, false, false, false, false, true]);
         toggle_provider_enabled(&mut flags, 0);
-        assert_eq!(flags, [false, false, false, false, false, false, true]);
-        toggle_provider_enabled(&mut flags, 6);
-        assert_eq!(flags, [false, false, false, false, false, false, true]);
+        assert_eq!(flags, [false, false, false, false, false, true]);
+        toggle_provider_enabled(&mut flags, 5);
+        assert_eq!(flags, [false, false, false, false, false, true]);
     }
 
     #[test]
     fn auth_required_provider_can_be_disabled_while_another_remains_enabled() {
-        let mut flags = [false, false, false, false, false, true, true];
+        let mut flags = [false, false, false, false, true, true];
         let entries = model_menu_entries(
             crate::localization::LanguageId::English.strings(),
             flags,
             [false, false, false, true, false],
         );
 
-        assert_eq!(entries[5].id, IDM_MODEL_GROK);
-        assert_eq!(entries[5].label, "Grok");
-        toggle_provider_enabled(&mut flags, 5);
+        assert_eq!(entries[4].id, IDM_MODEL_GROK);
+        assert_eq!(entries[4].label, "Grok");
+        toggle_provider_enabled(&mut flags, 4);
 
-        assert_eq!(flags, [false, false, false, false, false, false, true]);
+        assert_eq!(flags, [false, false, false, false, false, true]);
     }
 
     #[test]
     fn model_login_action_is_adjacent_only_for_enabled_auth_required_provider() {
         let entries = model_menu_entries(
             crate::localization::LanguageId::English.strings(),
-            [true, false, false, false, false, true, false],
+            [true, false, false, false, true, false],
             [false, false, true, true, true],
         );
         let ids: Vec<u16> = entries.iter().map(|entry| entry.id).collect();
@@ -5447,29 +5310,27 @@ mod tests {
                 IDM_MODEL_CODEX,
                 IDM_MODEL_ANTIGRAVITY,
                 IDM_MODEL_ANTIGRAVITY_CLAUDE,
-                IDM_MODEL_ANTIGRAVITY_ARGON,
                 IDM_MODEL_GROK,
                 IDM_LOGIN_GROK,
                 IDM_MODEL_CURSOR,
             ]
         );
-        assert_eq!(entries[5].label, "Grok");
-        assert_eq!(entries[6].label, "Log in to Grok...");
-        assert_eq!(entries[5].provider, Some(Provider::Grok));
-        assert_eq!(entries[6].provider, None);
+        assert_eq!(entries[4].label, "Grok");
+        assert_eq!(entries[5].label, "Log in to Grok...");
+        assert_eq!(entries[4].provider, Some(Provider::Grok));
+        assert_eq!(entries[5].provider, None);
     }
 
     #[test]
     fn model_rows_keep_provider_metadata_and_native_login_rows() {
         let entries = model_menu_entries(
             crate::localization::LanguageId::English.strings(),
-            [true, true, true, false, false, true, true],
+            [true, true, true, false, true, true],
             [true, false, true, false, true],
         );
         let expected_providers = [
             Provider::Claude,
             Provider::Codex,
-            Provider::Antigravity,
             Provider::Antigravity,
             Provider::Antigravity,
             Provider::Grok,
@@ -5484,7 +5345,6 @@ mod tests {
                 IDM_MODEL_ANTIGRAVITY,
                 IDM_LOGIN_ANTIGRAVITY,
                 IDM_MODEL_ANTIGRAVITY_CLAUDE,
-                IDM_MODEL_ANTIGRAVITY_ARGON,
                 IDM_MODEL_GROK,
                 IDM_MODEL_CURSOR,
                 IDM_LOGIN_CURSOR,
@@ -5495,7 +5355,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.checked)
                 .collect::<Vec<_>>(),
-            vec![true, false, true, true, false, false, false, true, true, false]
+            vec![true, false, true, true, false, false, true, true, false]
         );
 
         for provider in expected_providers {
@@ -5849,10 +5709,8 @@ mod tests {
             false,
             false,
             false,
-            false,
             true,
             true,
-            "",
             "",
             "",
             "",
@@ -5860,7 +5718,7 @@ mod tests {
             "stale 42%",
             "...",
         );
-        assert_eq!(top_slots, [false, false, false, false, false, false, false]);
+        assert_eq!(top_slots, [false, false, false, false, false, false]);
 
         let bottom_slots = usage_slot_draw_states(
             false,
@@ -5868,10 +5726,8 @@ mod tests {
             false,
             false,
             false,
-            false,
             true,
             true,
-            "",
             "",
             "",
             "",
@@ -5879,10 +5735,7 @@ mod tests {
             "37% · 2d",
             "12% · 9d",
         );
-        assert_eq!(
-            bottom_slots,
-            [false, false, false, false, false, true, true]
-        );
+        assert_eq!(bottom_slots, [false, false, false, false, true, true]);
     }
 
     #[test]
@@ -5914,17 +5767,17 @@ mod tests {
         );
         assert_eq!(
             usage_slot_draw_states(
-                true, false, true, false, false, false, true, true, "", &codex.0, "", "", "",
-                &grok.0, &cursor.0
+                true, false, true, false, false, true, true, "", &codex.0, "", "", &grok.0,
+                &cursor.0
             ),
-            [false, true, false, false, false, false, false]
+            [false, true, false, false, false, false]
         );
         assert_eq!(
             usage_slot_draw_states(
-                false, false, true, false, false, false, true, true, "", &codex.1, "", "", "",
-                &grok.1, &cursor.1
+                false, false, true, false, false, true, true, "", &codex.1, "", "", &grok.1,
+                &cursor.1
             ),
-            [false, true, false, false, false, true, true]
+            [false, true, false, false, true, true]
         );
     }
 
@@ -6081,7 +5934,7 @@ mod tests {
         assert!(snapshot.iter().any(|entry| entry.starts_with("codex|")));
         assert!(snapshot
             .iter()
-            .any(|entry| entry.starts_with("gemini:antigravity|")));
+            .any(|entry| entry.starts_with("gemini:antigravity-unified|")));
         assert!(snapshot.iter().any(|entry| entry.starts_with("grok|")));
         assert!(snapshot.iter().any(|entry| entry.starts_with("cursor|")));
     }
@@ -6102,7 +5955,6 @@ fn show_context_menu(hwnd: HWND) {
             show_codex,
             show_antigravity,
             show_antigravity_claude,
-            show_antigravity_argon,
             show_grok,
             show_cursor,
             claude_code_auth_required,
@@ -6128,7 +5980,6 @@ fn show_context_menu(hwnd: HWND) {
                     s.show_codex,
                     s.show_antigravity,
                     s.show_antigravity_claude,
-                    s.show_antigravity_argon,
                     s.show_grok,
                     s.show_cursor,
                     s.claude_code_auth_required,
@@ -6149,7 +6000,6 @@ fn show_context_menu(hwnd: HWND) {
                     UpdateStatus::Idle,
                     true,
                     true,
-                    false,
                     false,
                     false,
                     false,
@@ -6217,7 +6067,6 @@ fn show_context_menu(hwnd: HWND) {
                 show_codex,
                 show_antigravity,
                 show_antigravity_claude,
-                show_antigravity_argon,
                 show_grok,
                 show_cursor,
             ],
@@ -6262,13 +6111,12 @@ fn show_context_menu(hwnd: HWND) {
         let logo_modes = lock_state()
             .as_ref()
             .map(|s| s.logo_modes)
-            .unwrap_or([false; 7]);
+            .unwrap_or([false; 6]);
         let labels = [
             strings.claude_code_model,
             strings.codex_model,
             strings.antigravity_model,
             strings.antigravity_claude_model,
-            strings.antigravity_argon_model,
             strings.grok_model,
             strings.cursor_model,
         ];
@@ -6559,16 +6407,12 @@ fn paint(hdc: HDC, hwnd: HWND) {
         codex_weekly_text,
         antigravity_session_pct,
         antigravity_claude_session_pct,
-        antigravity_argon_session_pct,
         antigravity_session_text,
         antigravity_claude_session_text,
-        antigravity_argon_session_text,
         antigravity_weekly_pct,
         antigravity_claude_weekly_pct,
-        antigravity_argon_weekly_pct,
         antigravity_weekly_text,
         antigravity_claude_weekly_text,
-        antigravity_argon_weekly_text,
         grok_session_pct,
         grok_session_text,
         grok_weekly_pct,
@@ -6581,7 +6425,6 @@ fn paint(hdc: HDC, hwnd: HWND) {
         show_codex,
         show_antigravity,
         show_antigravity_claude,
-        show_antigravity_argon,
         show_grok,
         show_cursor,
     ) = {
@@ -6600,16 +6443,12 @@ fn paint(hdc: HDC, hwnd: HWND) {
                 s.codex_weekly_text.clone(),
                 s.antigravity_session_percent,
                 s.antigravity_claude_session_percent,
-                s.antigravity_argon_session_percent,
                 s.antigravity_session_text.clone(),
                 s.antigravity_claude_session_text.clone(),
-                s.antigravity_argon_session_text.clone(),
                 s.antigravity_weekly_percent,
                 s.antigravity_claude_weekly_percent,
-                s.antigravity_argon_weekly_percent,
                 s.antigravity_weekly_text.clone(),
                 s.antigravity_claude_weekly_text.clone(),
-                s.antigravity_argon_weekly_text.clone(),
                 s.grok_session_percent,
                 s.grok_session_text.clone(),
                 s.grok_weekly_percent,
@@ -6622,7 +6461,6 @@ fn paint(hdc: HDC, hwnd: HWND) {
                 s.show_codex,
                 s.show_antigravity,
                 s.show_antigravity_claude,
-                s.show_antigravity_argon,
                 s.show_grok,
                 s.show_cursor,
             ),
@@ -6685,16 +6523,12 @@ fn paint(hdc: HDC, hwnd: HWND) {
             &codex_weekly_text,
             antigravity_session_pct,
             antigravity_claude_session_pct,
-            antigravity_argon_session_pct,
             &antigravity_session_text,
             &antigravity_claude_session_text,
-            &antigravity_argon_session_text,
             antigravity_weekly_pct,
             antigravity_claude_weekly_pct,
-            antigravity_argon_weekly_pct,
             &antigravity_weekly_text,
             &antigravity_claude_weekly_text,
-            &antigravity_argon_weekly_text,
             grok_session_pct,
             &grok_session_text,
             grok_weekly_pct,
@@ -6707,7 +6541,6 @@ fn paint(hdc: HDC, hwnd: HWND) {
             show_codex,
             show_antigravity,
             show_antigravity_claude,
-            show_antigravity_argon,
             show_grok,
             show_cursor,
             &codex_accent,
@@ -6740,8 +6573,6 @@ fn draw_row(
     antigravity_text: &str,
     antigravity_claude_percent: f64,
     antigravity_claude_text: &str,
-    antigravity_argon_percent: f64,
-    antigravity_argon_text: &str,
     grok_percent: f64,
     grok_text: &str,
     cursor_percent: f64,
@@ -6750,7 +6581,6 @@ fn draw_row(
     show_codex: bool,
     show_antigravity: bool,
     show_antigravity_claude: bool,
-    show_antigravity_argon: bool,
     show_grok: bool,
     show_cursor: bool,
     claude_accent: &Color,
@@ -6765,7 +6595,6 @@ fn draw_row(
         show_codex,
         show_antigravity,
         show_antigravity_claude,
-        show_antigravity_argon,
         show_grok,
         show_cursor,
     ];
@@ -6774,14 +6603,13 @@ fn draw_row(
         state
             .as_ref()
             .map(layout_for_state)
-            .unwrap_or_else(|| crate::widget_layout::layout(None, enabled, [false; 7]))
+            .unwrap_or_else(|| crate::widget_layout::layout(None, enabled, [false; 6]))
     };
     let percents = [
         claude_percent,
         codex_percent,
         antigravity_percent,
         antigravity_claude_percent,
-        antigravity_argon_percent,
         grok_percent,
         cursor_percent,
     ];
@@ -6790,7 +6618,6 @@ fn draw_row(
         codex_text,
         antigravity_text,
         antigravity_claude_text,
-        antigravity_argon_text,
         grok_text,
         cursor_text,
     ];
@@ -6799,14 +6626,12 @@ fn draw_row(
         codex_accent,
         antigravity_accent,
         antigravity_accent,
-        antigravity_accent,
         grok_accent,
         cursor_accent,
     ];
     let providers = [
         Provider::Claude,
         Provider::Codex,
-        Provider::Antigravity,
         Provider::Antigravity,
         Provider::Antigravity,
         Provider::Grok,
@@ -6818,14 +6643,12 @@ fn draw_row(
         show_codex,
         show_antigravity,
         show_antigravity_claude,
-        show_antigravity_argon,
         show_grok,
         show_cursor,
         claude_text,
         codex_text,
         antigravity_text,
         antigravity_claude_text,
-        antigravity_argon_text,
         grok_text,
         cursor_text,
     );
@@ -6843,7 +6666,7 @@ fn draw_row(
             },
         );
         let mut column_x = x + sc(layout.label_width) + sc(LABEL_RIGHT_MARGIN);
-        for i in 0..7 {
+        for i in 0..6 {
             if !enabled[i] {
                 continue;
             }
@@ -6993,23 +6816,20 @@ fn usage_slot_draw_states(
     show_codex: bool,
     show_antigravity: bool,
     show_antigravity_claude: bool,
-    show_antigravity_argon: bool,
     show_grok: bool,
     show_cursor: bool,
     claude_text: &str,
     codex_text: &str,
     antigravity_text: &str,
     antigravity_claude_text: &str,
-    antigravity_argon_text: &str,
     grok_text: &str,
     cursor_text: &str,
-) -> [bool; 7] {
+) -> [bool; 6] {
     [
         show_claude_code && !claude_text.is_empty(),
         show_codex && !codex_text.is_empty(),
         show_antigravity && !antigravity_text.is_empty(),
         show_antigravity_claude && !antigravity_claude_text.is_empty(),
-        show_antigravity_argon && !top_row && !antigravity_argon_text.is_empty(),
         show_grok && !top_row && !grok_text.is_empty(),
         show_cursor && !top_row && !cursor_text.is_empty(),
     ]
@@ -7057,19 +6877,45 @@ mod hover_tests {
 
     #[test]
     fn hover_tooltip_sits_above_bottom_taskbar_and_below_top_taskbar() {
-        let screen = RECT { left: -1920, top: 0, right: 0, bottom: 831 };
-        let bottom = RECT { left: -1920, top: 785, right: -1463, bottom: 831 };
-        assert_eq!(hover_tooltip_position(-1800, bottom, screen, 400, 100, 4), (-1920, 681));
-        assert_eq!(hover_tooltip_position(-100, bottom, screen, 400, 100, 4), (-400, 681));
-        let top = RECT { left: -1920, top: 0, right: -1463, bottom: 46 };
-        assert_eq!(hover_tooltip_position(-1500, top, screen, 400, 100, 4), (-1700, 50));
+        let screen = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 831,
+        };
+        let bottom = RECT {
+            left: -1920,
+            top: 785,
+            right: -1463,
+            bottom: 831,
+        };
+        assert_eq!(
+            hover_tooltip_position(-1800, bottom, screen, 400, 100, 4),
+            (-1920, 681)
+        );
+        assert_eq!(
+            hover_tooltip_position(-100, bottom, screen, 400, 100, 4),
+            (-400, 681)
+        );
+        let top = RECT {
+            left: -1920,
+            top: 0,
+            right: -1463,
+            bottom: 46,
+        };
+        assert_eq!(
+            hover_tooltip_position(-1500, top, screen, 400, 100, 4),
+            (-1700, 50)
+        );
     }
 
     #[test]
     fn hover_column_follows_drawn_provider_columns() {
-        let enabled = [true, true, false, false, false, false, false];
-        let layout = crate::widget_layout::layout(None, enabled, [false; 7]);
-        let first = sc(LEFT_DIVIDER_W) + sc(DIVIDER_RIGHT_MARGIN) + sc(layout.label_width)
+        let enabled = [true, true, false, false, false, false];
+        let layout = crate::widget_layout::layout(None, enabled, [false; 6]);
+        let first = sc(LEFT_DIVIDER_W)
+            + sc(DIVIDER_RIGHT_MARGIN)
+            + sc(layout.label_width)
             + sc(LABEL_RIGHT_MARGIN);
         let column_width = |layout: &crate::widget_layout::Layout, i: usize| {
             sc(layout.graphics[i].width() + crate::widget_layout::GAP)
@@ -7085,10 +6931,10 @@ mod hover_tests {
         assert_eq!(hover_column_at(end, &layout, enabled), None);
 
         // A disabled provider takes no space: Grok comes right after Claude.
-        let enabled = [true, false, false, false, false, true, false];
-        let layout = crate::widget_layout::layout(None, enabled, [false; 7]);
+        let enabled = [true, false, false, false, true, false];
+        let layout = crate::widget_layout::layout(None, enabled, [false; 6]);
         let second = first + column_width(&layout, 0);
-        assert_eq!(hover_column_at(second, &layout, enabled), Some(5));
+        assert_eq!(hover_column_at(second, &layout, enabled), Some(4));
     }
 
     #[test]

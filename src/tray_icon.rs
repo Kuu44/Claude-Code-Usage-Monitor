@@ -14,7 +14,6 @@ const CLAUDE_TRAY_ICON_ID: u32 = 1;
 const CODEX_TRAY_ICON_ID: u32 = 2;
 const ANTIGRAVITY_TRAY_ICON_ID: u32 = 3;
 const ANTIGRAVITY_CLAUDE_TRAY_ICON_ID: u32 = 6;
-const ANTIGRAVITY_ARGON_TRAY_ICON_ID: u32 = 7;
 const GROK_TRAY_ICON_ID: u32 = 4;
 const CURSOR_TRAY_ICON_ID: u32 = 5;
 
@@ -34,7 +33,6 @@ pub enum TrayIconKind {
     Codex,
     Antigravity,
     AntigravityClaude,
-    AntigravityArgon,
     Grok,
     Cursor,
 }
@@ -52,7 +50,6 @@ impl TrayIconKind {
             Self::Codex => CODEX_TRAY_ICON_ID,
             Self::Antigravity => ANTIGRAVITY_TRAY_ICON_ID,
             Self::AntigravityClaude => ANTIGRAVITY_CLAUDE_TRAY_ICON_ID,
-            Self::AntigravityArgon => ANTIGRAVITY_ARGON_TRAY_ICON_ID,
             Self::Grok => GROK_TRAY_ICON_ID,
             Self::Cursor => CURSOR_TRAY_ICON_ID,
         }
@@ -63,9 +60,7 @@ fn provider_for_kind(kind: TrayIconKind) -> Provider {
     match kind {
         TrayIconKind::Claude => Provider::Claude,
         TrayIconKind::Codex => Provider::Codex,
-        TrayIconKind::Antigravity
-        | TrayIconKind::AntigravityClaude
-        | TrayIconKind::AntigravityArgon => Provider::Antigravity,
+        TrayIconKind::Antigravity | TrayIconKind::AntigravityClaude => Provider::Antigravity,
         TrayIconKind::Grok => Provider::Grok,
         TrayIconKind::Cursor => Provider::Cursor,
     }
@@ -135,7 +130,6 @@ pub fn create_icon(kind: TrayIconKind, percent: Option<f64>) -> HICON {
         TrayIconKind::Codex
             | TrayIconKind::Antigravity
             | TrayIconKind::AntigravityClaude
-            | TrayIconKind::AntigravityArgon
             | TrayIconKind::Grok
             | TrayIconKind::Cursor
     ) {
@@ -169,9 +163,7 @@ pub fn create_icon(kind: TrayIconKind, percent: Option<f64>) -> HICON {
         TrayIconKind::Codex => {
             native_interop::provider_color(Provider::Codex, ProviderColorRole::TrayText, false)
         }
-        TrayIconKind::Antigravity
-        | TrayIconKind::AntigravityClaude
-        | TrayIconKind::AntigravityArgon
+        TrayIconKind::Antigravity | TrayIconKind::AntigravityClaude
             if percent.unwrap_or(0.0) >= 90.0 =>
         {
             native_interop::provider_color(
@@ -180,13 +172,13 @@ pub fn create_icon(kind: TrayIconKind, percent: Option<f64>) -> HICON {
                 false,
             )
         }
-        TrayIconKind::Antigravity
-        | TrayIconKind::AntigravityClaude
-        | TrayIconKind::AntigravityArgon => native_interop::provider_color(
-            Provider::Antigravity,
-            ProviderColorRole::TrayText,
-            false,
-        ),
+        TrayIconKind::Antigravity | TrayIconKind::AntigravityClaude => {
+            native_interop::provider_color(
+                Provider::Antigravity,
+                ProviderColorRole::TrayText,
+                false,
+            )
+        }
         TrayIconKind::Grok if percent.unwrap_or(0.0) >= 90.0 => native_interop::provider_color(
             Provider::Grok,
             ProviderColorRole::TrayHighUsageText,
@@ -214,9 +206,7 @@ pub fn create_icon(kind: TrayIconKind, percent: Option<f64>) -> HICON {
         TrayIconKind::Codex => {
             native_interop::provider_color(Provider::Codex, ProviderColorRole::TrayText, false)
         }
-        TrayIconKind::Antigravity
-        | TrayIconKind::AntigravityClaude
-        | TrayIconKind::AntigravityArgon
+        TrayIconKind::Antigravity | TrayIconKind::AntigravityClaude
             if percent.unwrap_or(0.0) >= 90.0 =>
         {
             native_interop::provider_color(
@@ -225,13 +215,13 @@ pub fn create_icon(kind: TrayIconKind, percent: Option<f64>) -> HICON {
                 false,
             )
         }
-        TrayIconKind::Antigravity
-        | TrayIconKind::AntigravityClaude
-        | TrayIconKind::AntigravityArgon => native_interop::provider_color(
-            Provider::Antigravity,
-            ProviderColorRole::TrayText,
-            false,
-        ),
+        TrayIconKind::Antigravity | TrayIconKind::AntigravityClaude => {
+            native_interop::provider_color(
+                Provider::Antigravity,
+                ProviderColorRole::TrayText,
+                false,
+            )
+        }
         TrayIconKind::Grok if percent.unwrap_or(0.0) >= 90.0 => native_interop::provider_color(
             Provider::Grok,
             ProviderColorRole::TrayHighUsageText,
@@ -255,9 +245,7 @@ pub fn create_icon(kind: TrayIconKind, percent: Option<f64>) -> HICON {
         None => match kind {
             TrayIconKind::Claude => String::new(),
             TrayIconKind::Codex => "C".to_string(),
-            TrayIconKind::Antigravity
-            | TrayIconKind::AntigravityClaude
-            | TrayIconKind::AntigravityArgon => "A".to_string(),
+            TrayIconKind::Antigravity | TrayIconKind::AntigravityClaude => "A".to_string(),
             TrayIconKind::Grok => "G".to_string(),
             TrayIconKind::Cursor => "U".to_string(),
         },
@@ -536,9 +524,6 @@ pub fn sync(hwnd: HWND, icons: &[TrayIconData]) {
     let show_antigravity_claude = icons
         .iter()
         .find(|icon| matches!(icon.kind, TrayIconKind::AntigravityClaude));
-    let show_antigravity_argon = icons
-        .iter()
-        .find(|icon| matches!(icon.kind, TrayIconKind::AntigravityArgon));
     let show_grok = icons
         .iter()
         .find(|icon| matches!(icon.kind, TrayIconKind::Grok));
@@ -574,13 +559,6 @@ pub fn sync(hwnd: HWND, icons: &[TrayIconData]) {
         remove(hwnd, TrayIconKind::AntigravityClaude);
     }
 
-    if let Some(icon) = show_antigravity_argon {
-        add(hwnd, icon.kind, icon.percent, &icon.tooltip);
-        update(hwnd, icon.kind, icon.percent, &icon.tooltip);
-    } else {
-        remove(hwnd, TrayIconKind::AntigravityArgon);
-    }
-
     if let Some(icon) = show_grok {
         add(hwnd, icon.kind, icon.percent, &icon.tooltip);
         update(hwnd, icon.kind, icon.percent, &icon.tooltip);
@@ -598,7 +576,6 @@ pub fn sync(hwnd: HWND, icons: &[TrayIconData]) {
 
 pub fn remove_all(hwnd: HWND) {
     remove(hwnd, TrayIconKind::AntigravityClaude);
-    remove(hwnd, TrayIconKind::AntigravityArgon);
     remove(hwnd, TrayIconKind::Claude);
     remove(hwnd, TrayIconKind::Codex);
     remove(hwnd, TrayIconKind::Antigravity);
@@ -639,7 +616,6 @@ mod tests {
             TrayIconKind::Codex,
             TrayIconKind::Antigravity,
             TrayIconKind::AntigravityClaude,
-            TrayIconKind::AntigravityArgon,
             TrayIconKind::Grok,
             TrayIconKind::Cursor,
         ];
@@ -647,11 +623,7 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), kinds.len());
-        for kind in [
-            TrayIconKind::Antigravity,
-            TrayIconKind::AntigravityClaude,
-            TrayIconKind::AntigravityArgon,
-        ] {
+        for kind in [TrayIconKind::Antigravity, TrayIconKind::AntigravityClaude] {
             assert_eq!(provider_for_kind(kind), Provider::Antigravity);
         }
     }
